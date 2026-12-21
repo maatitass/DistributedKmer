@@ -8,7 +8,7 @@ Il piano segue rigorosamente [AGENTS.md](../AGENTS.md) e il principio **KISS / Y
 
 - **Prototipo accademico solido, non prodotto enterprise:** codice lineare, procedurale, leggibile e facile da spiegare all'esame. Funzioni semplici al posto di gerarchie di classi, factory o wrapper di indirezione.
 - **Massimo parallelismo tra agenti:** una breve **Fase 0** fissa contratti, schemi, helper comuni e fixture sintetiche condivise; subito dopo **7 fasi atomiche** possono procedere in parallelo senza conflitti di file.
-- **Stage Cloud Azure totalmente disaccoppiato:** l'infrastruttura Azure (4 VM Spark Standalone + Blob/ADLS + trasferimento ENA→Azure) è isolata in uno stage indipendente, implementabile e attivabile in qualsiasi momento senza modificare la logica dei motori, dei benchmark o delle dashboard.
+- **Stage Cloud Azure totalmente disaccoppiato:** l'infrastruttura Azure (5 VM: 1 gestore Large + 4 worker Spark Standalone omogenei, più storage condiviso Blob/ADLS o NFS) è isolata in uno stage indipendente, implementabile e attivabile in qualsiasi momento senza modificare la logica dei motori, dei benchmark o delle dashboard.
 - **Autonomia per fase:** questo documento fissa solo le decisioni architetturali e i **punti di contatto** tra i pezzi. Le scelte implementative interne restano all'agente di ciascuna fase.
 
 ---
@@ -20,7 +20,7 @@ Tutte le scelte trasversali fissate prima di delegare le singole fasi:
 | Area | Decisione fissata | Motivazione (KISS / Specifica) |
 |---|---|---|
 | **Ambiente locale** | `uv` + Python `3.11` (`pyproject.toml`), PySpark 3.5 in `local[*]` con OpenJDK 17 locale | Setup leggero, test `pytest` veloci senza overhead Docker; codice Spark identico tra locale e cluster Azure. |
-| **Astrazione Storage** | Singolo parametro `STORAGE_ROOT` risolto da helper puri (`./storage` in locale; `abfss://...` o mount su Azure) | Nessun layer astratto di storage: DuckDB, Spark e Python usano i path/URI nativi. |
+| **Astrazione Storage** | Singolo parametro `STORAGE_ROOT` risolto da helper puri (`./storage` in locale; mount NFS `/mnt/kmer_storage` oppure `abfss://...` / `blobfuse2` su Azure) | Nessun layer astratto di storage: DuckDB, Spark e Python usano i path/URI nativi. |
 | **Definizione Dataset** | Manifest JSON leggero in `processed/datasets/<dataset_id>.json` che referenzia i run in `processed/sequences/` | Zero duplicazione di GB di sequenze tra `dev`, `small`, `medium`, `large`, ecc. (Spec. §22). |
 | **Formato Output K-mer** | Contratto Parquet unico `(kmer: string, count: int64)` con `dataset_id` e `k` nel path; FastKmer usa 2-bit (`uint64`) internamente e decodifica solo i k-mer distinti in output | Equivalenza immediata 1:1 tra i 4 motori, output ispezionabile, query dirette dalla dashboard genomica. |
 | **Convenzioni K-mer** | Alfabeto `{A,C,G,T}` uppercase; basi ambigue spezzano la sequenza (nessun k-mer attraverso `N`); canonicalizzazione `min(kmer, revcomp(kmer))`; `1 <= k <= 31`; reads duplicate preservate | Garantisce correttezza scientifica e coerenza con la codifica 2-bit `A=00, C=01, G=10, T=11` (`A < C < G < T`). |
@@ -235,10 +235,22 @@ Una singola funzione `build_spark_session(app_name, config, *, partitions=None, 
 
 ### 4.5 Punto di Contatto Stage Cloud (Azure)
 
+Topologia reale assegnata nel Resource Group `MAURINOHDPLA-RG` (Ubuntu 22.04 LTS, VNet `10.0.0.0/16`, subnet `10.0.1.0/24`, utente admin `Bonoliadmin`):
+
+| VM | Ruolo nel progetto | Risorse | IP privato (fisso) |
+|---|---|---|---|
+| `my-Bonoli-vm-worker-1` | **Gestore**: Spark Master, Driver, History Server, Benchmark Runner, Dashboard, Ingestion/Preprocessing, DuckDB Scale-Up, eventuale server NFS | 16 vCPU, 64 GB RAM | `10.0.1.7` |
+| `my-Bonoli-vm-VM-1` | **Spark Worker 1** *(+ DuckDB single-worker a cluster fermo)* | 4 vCPU, 16 GB RAM | `10.0.1.6` |
+| `my-Bonoli-vm-VM-2` | **Spark Worker 2** | 4 vCPU, 16 GB RAM | `10.0.1.4` |
+| `my-Bonoli-vm-VM-3` | **Spark Worker 3** | 4 vCPU, 16 GB RAM | `10.0.1.8` |
+| `my-Bonoli-vm-VM-4` | **Spark Worker 4** | 4 vCPU, 16 GB RAM | `10.0.1.5` |
+
+> I 4 worker omogenei sommano **16 vCPU / 64 GB RAM**, garantendo parità hardware esatta nel confronto Scale-Up (`worker-1`) vs Scale-Out (`VM-1..4`) e scaling lineare su `1, 2, 3, 4` worker.
+
 Lo Stage Cloud si collega al resto del progetto attraverso **esattamente 3 ganci leggeri** (previsti da Fase 0 e Fase 1):
-1. `configs/azure.yaml`: imposta `storage_root` (`abfss://...` o mount locale), `spark.master` (`spark://<vm1>:7077`), `spark_extra_conf` (credenziali/connettore Hadoop Azure via env var, mai hardcoded!) e `spark_event_log_dir`.
-2. `ingestion/storage.py` (Fase 1): espone una funzione `transfer_file(source_url, dest_path, ...)` con implementazione locale di default; lo Stage Cloud aggiunge `ingestion/azure_transfer.py` (o flag `backend="azure"`) per scaricare direttamente da ENA allo storage Azure senza transitare dal Mac.
-3. `infrastructure/`: script shell idempotenti e istruzioni riproducibili per configurare le 4 VM Azure (Java 17, Spark Standalone Master/Worker/History Server, `uv`, accesso condiviso allo storage).
+1. `configs/azure.yaml`: imposta `storage_root` (mount NFS `/mnt/kmer_storage` oppure `abfss://...`/`blobfuse2`), `spark.master` sull'IP privato fisso (`spark://10.0.1.7:7077`), `spark_extra_conf` (eventuali credenziali/connettore Hadoop Azure via env var, mai hardcoded) e `spark_event_log_dir`.
+2. `ingestion/storage.py` (Fase 1): espone `transfer_file(source_url, dest_path, ...)` con scrittura POSIX locale di default (già sufficiente se si usa NFS su `worker-1`); se si usa Azure Blob/ADLS diretto, lo Stage Cloud aggiunge `ingestion/azure_transfer.py` per trasferire da ENA allo storage cloud senza transitare dal Mac.
+3. `infrastructure/`: script shell idempotenti per configurare le 5 VM (Java 17, Spark Standalone Master/Worker/History Server, `uv`, storage condiviso NFS o Blob/ADLS) usando solo IP privati `10.0.1.x` e accesso UI tramite tunnel SSH (`ssh -L`). Nessuna password o chiave privata viene salvata nel repository (`AGENTS.md` §9).
 
 ---
 
@@ -375,15 +387,22 @@ Lo Stage Cloud si collega al resto del progetto attraverso **esattamente 3 ganci
 
 ### Stage Cloud — Infrastruttura Azure, Spark Cluster e Storage *(Indipendente — attivabile in qualsiasi momento dopo Fase 0)*
 
-- **Obiettivo:** predisporre configurazione e script minimi per eseguire la pipeline e i benchmark sul cluster Azure (4 VM Spark Standalone + Azure Blob Storage / ADLS Gen2) e scaricare i dataset reali (`Small` 1 GB → `Stress Test`) direttamente da ENA verso Azure senza passare dal Mac.
-- **Ownership file:** `infrastructure/{README.md, setup_vm.sh, start_master.sh, start_worker.sh, start_history_server.sh, spark-defaults.conf.template}`, `configs/azure.yaml`, `ingestion/azure_transfer.py`.
+- **Obiettivo:** predisporre configurazione e script minimi per eseguire la pipeline e i benchmark sulle **5 VM Azure** in `MAURINOHDPLA-RG` (`my-Bonoli-vm-worker-1` come gestore 16 vCPU/64 GB + `VM-1..4` come 4 Spark Worker omogenei 4 vCPU/16 GB), configurare lo storage condiviso (Azure Blob/ADLS se disponibile, altrimenti NFS su `10.0.1.0/24`) e scaricare i dataset reali direttamente da ENA dentro Azure senza passare dal Mac.
+- **Ownership file:** `infrastructure/{README.md, setup_vm.sh, start_master.sh, start_worker.sh, start_history_server.sh, spark-defaults.conf.template}`, `configs/azure.yaml`, `ingestion/azure_transfer.py` *(opzionale, solo se si usa Blob/ADLS diretto)*.
 - **Punti di contatto:**
-  - *Usa:* `src/common/spark.py` (tramite `configs/azure.yaml` -> `spark_extra_conf` e `storage_root`) e `ingestion/storage.py`.
-  - *Segreti:* credenziali Azure lette **solo da variabili d'ambiente** (mai committate nel repo, `AGENTS.md` §9).
-- **Autonomia dell'agente:** scelta tra accesso `abfss://` (con `hadoop-azure` jars in Spark + `adlfs`/`azure-storage-blob` per DuckDB/Python) oppure mount condiviso `blobfuse2`, configurazione della memoria executor/worker in base alle specifiche reali delle VM, script per accendere/spegnere 1, 2 o 3 worker durante Strong/Weak Scaling.
-- **Edge case obbligatori:** variazione controllata del numero di worker (1, 2, 3); verifica che tutte le VM vedano lo stesso storage e la stessa directory `spark_event_logs/`; gestione pulita di `spark.local.dir` per evitare saturazione disco.
-- **Criteri di accettazione:** cluster Spark Standalone raggiungibile su Master UI (8080) e History Server (18080); smoke test end-to-end su dataset `dev` su Azure; trasferimento diretto ENA → Azure funzionante per almeno 1 run reale.
-- **Fuori scope:** Terraform/Pulumi/Ansible complessi, Kubernetes, YARN.
+  - *Usa:* `src/common/spark.py` (tramite `configs/azure.yaml` -> `spark_extra_conf`, `spark.master=spark://10.0.1.7:7077` e `storage_root`) e `ingestion/storage.py`.
+  - *Segreti:* credenziali SSH e eventuali chiavi Azure gestite solo fuori dal repo (chiavi SSH + variabili d'ambiente; mai committate, `AGENTS.md` §9).
+- **Autonomia dell'agente:**
+  - *Storage condiviso (da finalizzare dopo `lsblk`/`df -h` e check di `MAURINOHDPLA-RG`):* se presente Blob/ADLS -> `abfss://` o `blobfuse2`; se presenti solo le 5 VM -> server NFS su `worker-1` (`10.0.1.7`) montato allo stesso path su `VM-1..4`.
+  - *Gestione spazio disco (se OS disk da 30 GB / ~22 GB liberi):* opzione di pulizia dei `FASTQ.gz` subito dopo la conversione in Parquet, pulizia `results/kmer_counts/` a fine run, e uso dell'eventuale SSD temporaneo `/mnt` solo per `spark.local.dir` (shuffle/spill) o dataset ricreabili nella sessione, mantenendo codice e `results/{benchmarks,genomic_statistics}` sempre su disco persistente.
+  - Configurazione memoria/core executor sui 4 worker (es. 4 core, ~10–12 GB RAM utile per worker) e script per avviare/fermare selettivamente `1, 2, 3 o 4` worker durante Strong/Weak Scaling.
+- **Edge case obbligatori:**
+  - IP pubblici dinamici su `VM-1..4` dopo stop/start -> tutte le configurazioni interne devono usare esclusivamente gli IP privati fissi (`10.0.1.4`–`10.0.1.8`).
+  - Variazione controllata del numero di worker (`1, 2, 3, 4`) senza includere `worker-1` tra i worker Spark (per preservare l'omogeneità del cluster).
+  - Tutte le VM devono vedere lo stesso `STORAGE_ROOT` e la stessa directory `spark_event_logs/`.
+  - Procedura operativa chiara per Stop/Deallocate dal portale Azure a fine sessione (evitando dati persistenti su eventuali dischi effimeri `/mnt`) e tunnel SSH (`ssh -L`) per Spark UI (8080), History Server (18080) e Streamlit (8501).
+- **Criteri di accettazione:** cluster Spark Standalone raggiungibile su Master UI (8080) e History Server (18080) via tunnel SSH con 1–4 worker registrati; smoke test end-to-end su dataset `dev` su Azure con scrittura Parquet e Event Log verificati; download diretto ENA dentro Azure funzionante per almeno 1 run reale.
+- **Fuori scope:** Terraform/Pulumi/Ansible complessi, Kubernetes, YARN, esposizione pubblica non protetta delle porte Spark/Streamlit su internet.
 
 ---
 
@@ -394,7 +413,7 @@ Lo Stage Cloud si collega al resto del progetto attraverso **esattamente 3 ganci
 - **Attività principali:**
   1. **Wiring CLI (`main.py`):** sottocomandi semplici (`argparse`) per `ingest`, `preprocess`, `count`, `benchmark`, `analytics`, `dashboard` — zero business logic dentro `main.py`.
   2. **Test E2E cross-engine (`tests/test_integration_e2e.py`):** pipeline completa `ingest (mock/dev) -> preprocess -> 4 motori -> equivalence check -> benchmark -> analytics -> dashboard query smoke check`.
-  3. **Campagna sperimentale (Spec. §15 & §18):** equivalenza su `dev` reale, confronto 4 motori, Dataset Scaling, Strong Scaling (1/2/3 worker), Weak Scaling, analisi Shuffle & Partizionamento (`LPT` vs `Hash`), limiti/Stress test, ripetizioni multiple con mediana e variabilità.
+  3. **Campagna sperimentale (Spec. §15 & §18):** equivalenza su `dev` reale, confronto 4 motori, Dataset Scaling, Strong Scaling (`1/2/3/4` worker omogenei), Weak Scaling, confronto Scale-Up vs Scale-Out (DuckDB su `VM-1` 4 vCPU/16 GB vs 1 worker Spark e DuckDB su `worker-1` 16 vCPU/64 GB vs 4 worker Spark), analisi Shuffle & Partizionamento (`LPT` vs `Hash`), limiti/Stress test compatibilmente con lo spazio disco, ripetizioni multiple con mediana e variabilità.
   4. **Documentazione finale (`docs/` e `README.md`):** architettura, sorgenti dati, implementazioni, metodologia, analisi risultati, limiti e guida riproducibile.
 - **Criteri di accettazione:** suite `uv run pytest` completa verde; tutti i risultati sperimentali visibili nelle due dashboard; documentazione coerente con i risultati realmente misurati (`AGENTS.md` §7).
 
@@ -410,4 +429,4 @@ Lo Stage Cloud si collega al resto del progetto attraverso **esattamente 3 ganci
 ### Verifiche Manuali
 1. Avvio dashboard: `uv run streamlit run dashboard/app.py` e ispezione di entrambe le pagine (*Performance Analytics* e *Genomic Analytics*).
 2. Verifica Spark History Server sugli Event Log in `results/spark_event_logs/`.
-3. *(Quando Azure sarà disponibile)* Smoke test su 1, 2 e 3 worker e verifica della visibilità condivisa dello storage.
+3. *(Su Azure)* Smoke test su `1, 2, 3 e 4` worker, verifica della visibilità condivisa dello storage e accesso alle UI (Master 8080, History Server 18080, Streamlit 8501) tramite tunnel SSH.

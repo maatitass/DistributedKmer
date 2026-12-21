@@ -1,5 +1,7 @@
 # Distributed K-mer Counting with Apache Spark
 
+> **Nota di riferimento:** questo documento è la specifica funzionale e scientifica del progetto. Per contratti tecnici, schemi Parquet esatti, percorsi dei file e suddivisione delle fasi parallele fa fede [MASTER_PLAN.md](MASTER_PLAN.md).
+
 ## 1. Obiettivo del progetto
 
 Il progetto consiste nella realizzazione di un sistema Big Data per l'acquisizione, la gestione, l'elaborazione distribuita e l'analisi di grandi dataset genomici.
@@ -154,7 +156,7 @@ https://ena-docs.readthedocs.io/
 
 ## 6. Cloud Storage
 
-I dati saranno memorizzati attraverso Azure Blob Storage oppure Azure Data Lake Storage Gen2, in funzione delle risorse disponibili.
+I dati saranno memorizzati attraverso Azure Blob Storage oppure Azure Data Lake Storage Gen2 se disponibili nel Resource Group, oppure tramite uno storage condiviso NFS sulla rete privata Azure (`10.0.1.0/24`) nel caso siano disponibili solo le macchine virtuali.
 
 Lo storage sarà condiviso tra i nodi del cluster, evitando la necessità di replicare manualmente i dataset su ogni macchina virtuale.
 
@@ -308,22 +310,23 @@ Contiene i risultati degli esperimenti.
 
 ## 10. Infrastruttura distribuita
 
-L'elaborazione verrà effettuata attraverso un cluster Apache Spark configurato sulle quattro macchine virtuali Azure, se confermate dal docente.
+L'elaborazione verrà effettuata attraverso un cluster Apache Spark configurato sulle cinque macchine virtuali Azure assegnate nel Resource Group `MAURINOHDPLA-RG` (Ubuntu 22.04 LTS, VNet `10.0.0.0/16`, subnet `10.0.1.0/24`).
 
-Si utilizzerà inizialmente Spark Standalone, evitando l'introduzione di Kubernetes o YARN.
+Si utilizzerà Spark Standalone, evitando l'introduzione di Kubernetes o YARN.
 
-### Configurazione indicativa
+### Configurazione assegnata
 
-| Macchina | Ruolo |
-|---|---|
-| VM 1 | Spark Master, Driver, History Server |
-| VM 2 | Spark Worker |
-| VM 3 | Spark Worker |
-| VM 4 | Spark Worker |
+| Macchina | Risorse | IP privato | Ruolo |
+|---|---|---|---|
+| `my-Bonoli-vm-worker-1` | 16 vCPU, 64 GB RAM | `10.0.1.7` | Spark Master, Driver, History Server, Benchmark Runner, Dashboard, DuckDB Scale-Up, eventuale server NFS |
+| `my-Bonoli-vm-VM-1` | 4 vCPU, 16 GB RAM | `10.0.1.6` | Spark Worker 1 *(+ DuckDB single-worker a cluster fermo)* |
+| `my-Bonoli-vm-VM-2` | 4 vCPU, 16 GB RAM | `10.0.1.4` | Spark Worker 2 |
+| `my-Bonoli-vm-VM-3` | 4 vCPU, 16 GB RAM | `10.0.1.8` | Spark Worker 3 |
+| `my-Bonoli-vm-VM-4` | 4 vCPU, 16 GB RAM | `10.0.1.5` | Spark Worker 4 |
 
-La prima VM potrà inoltre ospitare il framework di benchmarking e la dashboard.
+I 4 worker omogenei totalizzano 16 vCPU e 64 GB di RAM, garantendo parità hardware esatta rispetto al nodo Large `my-Bonoli-vm-worker-1` (confronto Scale-Up vs Scale-Out).
 
-DuckDB verrà eseguito su una singola macchina virtuale, preferibilmente equivalente a uno dei worker Spark.
+DuckDB verrà eseguito sia su una macchina equivalente a un singolo worker Spark (`VM-1`, 4 vCPU / 16 GB) sia sul nodo Large (`worker-1`, 16 vCPU / 64 GB).
 
 Il cluster potrà essere utilizzato con differenti numeri di worker, permettendo di studiare la scalabilità dell'elaborazione.
 
@@ -615,15 +618,16 @@ Il confronto sistematico partirà da dataset relativamente piccoli, indicativame
 
 ### 15.3 Strong Scaling
 
-La dimensione del dataset rimarrà costante, aumentando il numero di worker.
+La dimensione del dataset rimarrà costante, aumentando il numero di worker omogenei.
 
 Configurazioni indicative:
 
-- 1 worker.
-- 2 worker.
-- 3 worker.
+- 1 worker (4 vCPU, 16 GB RAM).
+- 2 worker (8 vCPU, 32 GB RAM).
+- 3 worker (12 vCPU, 48 GB RAM).
+- 4 worker (16 vCPU, 64 GB RAM).
 
-L'obiettivo è valutare quanto l'aumento delle risorse computazionali riduca il tempo di esecuzione.
+L'obiettivo è valutare quanto l'aumento delle risorse computazionali riduca il tempo di esecuzione, affiancando anche il confronto Scale-Up (`worker-1`, 16 vCPU / 64 GB) vs Scale-Out (4 worker, 16 vCPU / 64 GB totali).
 
 ### 15.4 Weak Scaling
 

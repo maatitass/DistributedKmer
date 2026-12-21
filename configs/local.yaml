@@ -1,0 +1,17 @@
+storage_root: ./storage
+spark_event_log_dir: null  # Defaults to <storage_root>/results/spark_event_logs
+spark_extra_conf:
+  spark.driver.host: "127.0.0.1"
+  spark.ui.showConsoleProgress: "false"
+
+spark:
+  master: "local[*]"
+  driver_memory: "2g"
+  executor_memory: "2g"
+  executor_cores: null
+  default_partitions: 4
+  event_log_enabled: true
+
+duckdb:
+  threads: null
+  memory_limit: "4GB"
