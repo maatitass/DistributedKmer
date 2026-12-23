@@ -17,7 +17,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | Setup env | Completato | `21e1396` | `pyproject.toml`, `.python-version`, `uv.lock`, `.gitignore`, `docs/` |
 | **Fase 0** — Foundation, contratti e fixture | Completato | `main` (`4033136`) | 10 file creati, 18/18 test verdi (17 in sandbox + 1 Spark locale) |
 | Fase 1 — Data Ingestion (ENA) | Da fare | — | `ingestion/*` |
-| Fase 2 — Quality & Preprocessing | In corso (branch creato) | `preprocessing` (`4033136`) | `preprocessing/*` |
+| **Fase 2** — Quality & Preprocessing | Completato | `preprocessing` (`4f6cf12`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), 6/6 test verdi |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
 | Fase 4 — FastKmer-Py (+ Numba) | Da fare | — | `src/fastkmer/*` |
 | Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
@@ -241,6 +241,157 @@ Divisione bilanciata suggerita (basata sull'ownership esclusiva di `MASTER_PLAN.
    Spark scrive sempre campi `nullable=true` in Parquet; controllarlo causerebbe falsi errori. `partitioning=None` verifica lo schema fisico reale (incluso `run_id`, materializzato dentro il file).
 8. **Perché `spark.py` imposta `PYSPARK_PYTHON` e `spark.eventLog.enabled=true`?**
    `PYSPARK_PYTHON` forza gli executor a usare il Python del `.venv` di `uv`. Gli Event Log catturano stage/task/shuffle/spill anche in caso di crash o OOM e alimentano parser metriche (Fase 5) e Spark History Server.
+
+---
+
+## Fase 2 — Data Quality, Integration & Preprocessing
+
+- **Data:** 2026-12-23
+- **Branch / Commit:** `preprocessing` (`4f6cf12`, diramato da `main`)
+
+### 1. Obiettivo e ruolo
+
+La Fase 2 implementa lo strato di **validazione, controllo qualità, riconciliazione dei metadati ambientali e conversione in Parquet** che trasforma i file grezzi del livello `raw/` (prodotti dalla Fase 1 o dalle fixture sintetiche di Fase 0) nel livello `processed/` pronto per essere letto da tutti i motori di conteggio (DuckDB, Spark SQL, Spark RDD, FastKmer-Py) e dalla dashboard genomica.
+
+In concreto, la Fase 2 copre cinque responsabilità distinte:
+
+1. **Parsing FASTQ streaming e validazione strutturale** (`preprocessing/fastq.py`): legge file `.fastq.gz` (o `.fastq`) 4 righe per volta a memoria costante, normalizza le sequenze in uppercase e scarta i record malformati o troncati preservando basi ambigue e read duplicate.
+2. **Calcolo delle metriche di qualità (QC)** (`preprocessing/quality.py`): accumula in streaming lunghezze, basi ambigue, Phred+33 medio e istogramma delle lunghezze per singolo run.
+3. **Riconciliazione dei metadati ambientali** (`preprocessing/integration.py`): normalizza `raw/metadata/ena_samples.json` (gestendo valori mancanti e alias ENA piatti) e garantisce che ogni `sample_id` referenziato dai run compaia in `processed/samples/samples.parquet`.
+4. **Conversione Parquet e creazione dataset manifest** (`preprocessing/conversion.py`): scrive `processed/sequences/run_id=<id>/part-0.parquet` a chunk tramite `ParquetWriter`, aggrega run single-end e paired-end in `runs.parquet` e `quality_reports.parquet`, costruisce i manifest JSON portabili (`processed/datasets/<dataset_id>.json`) ed espone una CLI autonoma.
+5. **Verifica isolata su fixture Fase 0** (`tests/test_preprocessing.py`): verifica tutti gli schemi Parquet §4.2.C, i casi limite richiesti da `MASTER_PLAN.md` §5 e l'equivalenza matematica dei k-mer rispetto a `count_kmers_reference`.
+
+```mermaid
+flowchart LR
+    IM["raw/manifests/ingestion_manifest.json"] --> CONV["preprocessing/conversion.py"]
+    FQ["raw/sequences/*.fastq.gz"] --> FASTQ["preprocessing/fastq.py"]
+    FASTQ --> QUAL["preprocessing/quality.py"]
+    FASTQ --> CONV
+    META["raw/metadata/ena_samples.json"] --> INT["preprocessing/integration.py"]
+    INT --> CONV
+
+    COMMON["src/common/{config,paths,schemas,datasets}"] -. "read-only" .-> CONV
+    COMMON -. "read-only" .-> INT
+
+    CONV --> SEQ["processed/sequences/run_id=ID/part-0.parquet"]
+    CONV --> RUNS["processed/runs/runs.parquet"]
+    CONV --> QC["processed/quality_reports/quality_reports.parquet"]
+    INT --> SMP["processed/samples/samples.parquet"]
+    CONV --> DS["processed/datasets/DATASET_ID.json"]
+```
+
+- **Isolamento di Fase 2:** nessuno dei file di Fase 0 (`src/common/*`, `configs/*`, `tests/fixtures/*`) è stato modificato; i test copiano solo `raw/` dalle fixture di Fase 0 in una directory temporanea e rigenerano l'intero strato `processed/` da zero.
+- **Collegamento a valle (Fasi 3–7 e Fase 8):** i motori di Fase 3 e Fase 4 leggono `processed/sequences/run_id=<id>/` tramite `resolve_sequence_paths(manifest, storage_root)`; Fase 6 usa `runs/` e `samples/`; Fase 7 (Genomic Analytics) legge `quality_reports/` e `samples/`.
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Motore di esecuzione** | Streaming Python puro (`gzip` + `pyarrow.parquet.ParquetWriter` a chunk) | RAM costante anche su file multi-GB, zero overhead JVM/Spark, esecuzione immediata su locale, NFS e `blobfuse2` | PySpark RDD/DataFrame (i `.fastq.gz` non sono splittabili da Hadoop/Spark: 1 file = 1 task, con avvio pesante) |
+| **Lettura binaria FASTQ** | Apertura in modalità `"rb"` con `readline()` e decodifica ASCII per record | Permette di sommare `len(raw_line)` ottenendo `file_size_uncompressed` esatto al byte senza rileggere il file | Apertura in testo `"rt"` (non misura i byte reali dei line ending né corrisponde al payload grezzo) |
+| **Run paired-end (`_1`/`_2`)** | Raggruppamento delle voci di `ingestion_manifest.json` per `run_id` | Produce un solo `processed/sequences/run_id=<id>/part-0.parquet` e 1 riga aggregata in `runs` e `quality_reports` (URL e checksum uniti con `;`) | Assumere 1 solo file per `run_id` (incompatibile con run paired-end Tara Oceans di Fase 1) |
+| **Filtri Phred / lunghezza** | Nessun filtro con drop di default; solo validazione strutturale FASTQ + metriche QC | Mantiene intatti i dati scientifici e codice semplice da prototipo (`AGENTS.md` §4, taglio YAGNI concordato) | Soglie Phred/lunghezza hardcoded o framework di filtraggio configurabile |
+| **Normalizzazione sequenze** | Uppercase con preservazione di basi ambigue IUPAC (`ACGTNRYSWKMBDHV`) e read duplicate | Coerente con `SPEC.md` §7 e `MASTER_PLAN.md` §2; rimuovere le `N` creerebbe k-mer artificiali inesistenti | Rimozione delle basi `N` o deduplicazione delle read |
+| **Calcolo veloce QC** | `str.count` per `A/C/G/T` + `sum(quality.encode("ascii")) - 33 * len(quality)` | Esegue i loop sui caratteri in C dentro CPython restando codice Python standard di 2 righe | Loop Python carattere-per-carattere `sum(ord(c) - 33 for c in quality)` (molto più lento su milioni di read) |
+| **Metadati ambientali** | JSON piatto (`ena_samples.json`) + alias ENA base (`sample_accession`, `lat`/`lon`, `marine_region`) e sentinelle `NA`/`not collected` → `null` | Semplice e allineato alle fixture di Fase 0; i `sample_id` del manifest assenti dai metadati ricevono una riga con campi `null` così i join a valle non li perdono | Parser XML BioSamples annidato, conversione unità complesse o cross-check rigido su `ena_runs.tsv` |
+| **Integrità e MD5** | Fail-fast su file mancante o `.fastq.gz` corrotto; MD5 ricalcolato solo con `verify_md5=True` oppure quando `md5_verified=False` e `truncated_reads is None` | Evita doppia scansione su GB già verificati in Fase 1, gestisce correttamente gli slice troncati `dev` e impedisce Parquet parziali corrotti | Ricalcolo MD5 forzato sempre oppure skip silenzioso dei file corrotti |
+| **Idempotenza riscrittura** | Rimozione dei vecchi `*.parquet` in `run_id=<id>/` prima di scrivere `part-0.parquet` e rigenerazione pulita di `runs`/`quality_reports`/`samples` | Deterministico, zero righe duplicate tra riesecuzioni, nessuna logica complessa di merge incrementale | Upsert/merge incrementale su `runs.parquet` e `quality_reports.parquet` |
+| **Colonna `run_id` fisica** | Materializzare tutte e 4 le colonne (`read_id`, `run_id`, `sample_id`, `sequence`) dentro `part-0.parquet` | Rispetta `validate_parquet_schema(..., partitioning=None)` e consente lettura diretta da DuckDB, PyArrow e Spark senza opzioni Hive | Scrivere solo 3 colonne affidandosi al nome cartella `run_id=<id>/` |
+
+### 3. Dettaglio dei file creati
+
+#### `preprocessing/__init__.py`
+Contiene solo la docstring del package, coerentemente con `src/common/__init__.py`, evitando import eager di `pyarrow` quando non necessari.
+
+#### `preprocessing/fastq.py`
+Parser streaming puro per file `.fastq.gz` e `.fastq` non compressi (`93` righe):
+- `IUPAC_BASES = frozenset("ACGTNRYSWKMBDHV")`: definisce l'alfabeto nucleotidico ammesso (basi canoniche + codici di ambiguità IUPAC).
+- `validate_fastq_record(header, sequence, separator, quality) -> tuple[str, str, str] | None`:
+  - Verifica che `header` inizi con `"@"` e prende come `read_id` il primo token separato da spazi dopo `"@"` (es. `@ERR598947.1 length=101` → `ERR598947.1`).
+  - Verifica `separator.startswith("+")`, sequenza non vuota e `len(sequence) == len(quality)`.
+  - Controlla che la stringa qualità rientri nel range ASCII stampabile Phred+33 (`'!'` = 33 fino a `'~'` = 126).
+  - Converte la sequenza in uppercase e rifiuta caratteri estranei a `IUPAC_BASES` (es. cifre o simboli). Restituisce `(read_id, sequence_upper, quality)` oppure `None`.
+- `iter_fastq_records(file_path)`:
+  - Solleva `FileNotFoundError` se il file non esiste; sceglie `gzip.open` se il nome termina con `.gz`, altrimenti `open`, sempre in modalità binaria `"rb"`.
+  - Legge 4 righe per volta e somma i byte grezzi (`raw_bytes`). Se il file termina con un record incompleto (< 4 righe) o contiene byte non-ASCII, emette `(None, raw_bytes)`.
+  - Intercetta `(gzip.BadGzipFile, EOFError, zlib.error)` su tutto il blocco `with` (includendo il controllo CRC in chiusura) e li converte in un `ValueError` esplicito con il percorso del file.
+
+#### `preprocessing/quality.py`
+Accumulatore streaming procedurale delle statistiche QC per singolo run (`93` righe):
+- `count_ambiguous_bases(sequence)`: calcola `len(upper) - (upper.count("A") + upper.count("C") + upper.count("G") + upper.count("T"))`.
+- `sum_phred_scores(quality)`: calcola `sum(quality.encode("ascii")) - 33 * len(quality)` in Phred+33 (es. `'I'` = ASCII 73 → punteggio `40`; `'5'` = ASCII 53 → punteggio `20`).
+- `init_quality_stats(run_id, sample_id)`, `update_quality_stats(stats, sequence, quality)` e `record_invalid_read(stats)`: aggiornano contatori scalari e `Counter()` delle lunghezze su un semplice `dict` mutabile, riutilizzabile trasparentemente su più file di uno stesso run paired-end.
+- `finalize_quality_report(stats)`: restituisce un dizionario con esattamente le 12 colonne di `SCHEMAS["quality_reports"]`. Calcola `mean_phred_score` pesata per base (`phred_sum / total_bases`) e serializza `length_histogram_json` con chiavi ordinate per lunghezza intera crescente. Se `valid_reads == 0`, restituisce `0` / `0.0` / `"{}"` evitando divisioni per zero.
+
+#### `preprocessing/integration.py`
+Normalizzazione e riconciliazione dei metadati ambientali dei campioni (`145` righe):
+- `_MISSING_VALUES`: insieme di sentinelle case-insensitive mappate a `None` (`""`, `"na"`, `"n/a"`, `"null"`, `"none"`, `"nan"`, `"not collected"`, `"not applicable"`, `"missing"`).
+- `_clean_str` e `_clean_float`: ripuliscono stringhe e convertono interi/float finiti (`math.isfinite`) o stringhe numeriche (es. `"-10.5"`), rifiutando `bool` e valori non numerici senza far fallire l'intera tabella.
+- `normalize_sample_record(raw)`: mappa lo schema piatto delle fixture e gli alias ENA più comuni (`sample_accession`, `marine_region`/`geographic_location`/`environment_biome`, `lat`, `lon`) alle 7 colonne di `SCHEMAS["samples"]`. Solleva `ValueError` se manca `sample_id`.
+- `load_and_reconcile_samples(samples_json_path, required_sample_ids=None)`: carica `ena_samples.json`, deduplica per `sample_id` preservando l'ordine e inserisce righe con campi ambientali `None` per eventuali `sample_id` presenti nei run processati ma assenti dal JSON.
+- `write_samples_table(sample_rows, output_dir)`: scrive `<output_dir>/samples.parquet` applicando `get_schema("samples")`.
+
+#### `preprocessing/conversion.py`
+Orchestrazione della conversione FASTQ → Parquet, costruzione dei dataset manifest e CLI standalone (`413` righe):
+- `load_ingestion_manifest(manifest_path)`: valida la presenza della lista non vuota `"runs"` e dei campi obbligatori `run_id`, `sample_id`, `local_rel_path`.
+- `_should_verify_md5(entry, verify_md5)` e `_compute_file_md5(file_path)`: calcola l'MD5 in streaming a chunk da 1 MB solo se `verify_md5=True` oppure se `md5_verified=False` su file non troncati (`truncated_reads is None`).
+- `convert_run_to_parquet(run_id, sample_id, manifest_entries, storage_root, *, chunk_size=50_000, verify_md5=False)`:
+  - Verifica esistenza e (se richiesto) MD5 di tutti i file del run prima di toccare la directory di output.
+  - Ripulisce eventuali `*.parquet` preesistenti in `processed/sequences/run_id=<run_id>/` e apre `pq.ParquetWriter` su `part-0.parquet` con `get_schema("sequences")`.
+  - Bufferizza fino a `chunk_size` read valide alla volta e fa flush a blocchi con `_flush_sequence_chunk`. Se `valid_reads == 0`, scrive comunque una tabella vuota con schema valido.
+  - In caso di eccezione durante la lettura (es. `.fastq.gz` corrotto), chiude il writer ed elimina il file `part-0.parquet` parziale prima di rilanciare l'errore.
+  - Restituisce `(run_row, quality_row)` con somme aggregate sui file paired-end e `source_url`/`checksum` uniti tramite `";"`.
+- `build_dataset_manifest(storage_root, dataset_id, run_ids=None, description="")`: legge `processed/runs/`, seleziona tutti i run o il sottoinsieme richiesto (errore `ValueError` su `run_id` sconosciuti o selezione vuota), calcola i totali esatti di byte compressi, non compressi, read e basi, scrive `sequence_paths` relativi (`processed/sequences/run_id=<id>`) e salva con `src.common.datasets.save_dataset_manifest`.
+- `run_preprocessing_pipeline(...)`: raggruppa il manifest per `run_id` (controllando coerenza di `sample_id` per run paired-end), converte ogni run, scrive `runs.parquet`, `quality_reports.parquet` e `samples.parquet`, e genera opzionalmente il dataset manifest.
+- CLI `python -m preprocessing.conversion`: supporta `--config`, `--storage-root`, `--chunk-size`, `--verify-md5`, `--dataset-id`, `--description`, `--run-ids`.
+
+#### `tests/test_preprocessing.py`
+Suite `pytest` da **6 casi di test** (`367` righe) eseguiti interamente in `tmp_path`:
+1. `test_fastq_parser_valid_invalid_truncated_and_corrupt`: verifica validazione header `@`, separatore `+`, mismatch lunghezza, caratteri non-IUPAC, record troncato a EOF, uppercase, preservazione `N` e read duplicate, conteggio esatto dei byte non compressi e `ValueError` su `.fastq.gz` corrotto.
+2. `test_quality_stats_metrics_and_empty_run`: verifica `ambiguous_bases`, `mean_phred_score` pesata (`(4*40 + 6*20) / 10 = 28.0`), `min/mean/max_read_length`, `length_histogram_json` e comportamento sicuro con `valid_reads == 0`.
+3. `test_integration_reconcile_flat_aliases_and_missing_values`: verifica alias piatti ENA (`sample_accession`, `lat`, `lon`, `marine_region`), stringhe numeriche e sentinelle mancanti (`"NA"`, `"not collected"`, `""`) → `None`, `sample_id` non presente nel JSON → riga `null` e `validate_parquet_schema(..., "samples")`.
+4. `test_pipeline_on_phase0_raw_fixtures_schemas_and_kmer_equivalence`: isola solo `raw/` generato da `generate_all_fixtures`, esegue `run_preprocessing_pipeline(..., chunk_size=3, dataset_id="dev_test")`, valida tutti e 4 gli schemi Parquet (`samples`, `runs`, `quality_reports`, `sequences`), verifica i numeri esatti di QC (`SYN_RUN_1`: `7` valide / `1` invalida / `3` basi ambigue / Phred `40.0`; `SYN_RUN_2`: `5` valide / `1` invalida / `6` basi ambigue / Phred `40.0`), verifica `total_reads=12`, `total_bases=110` e `total_uncompressed_bytes > total_compressed_bytes > 0`, e confronta i k-mer (`k=5`) contro `count_kmers_reference` tramite `assert_kmer_counts_equal`.
+5. `test_paired_end_run_aggregation_empty_run_and_md5_check`: verifica raggruppamento paired-end (`PAIR_1_1.fastq.gz` + `PAIR_1_2.fastq.gz` → 1 solo `run_id=PAIR_1/`, 1 riga aggregata in `runs` e `quality_reports`, Phred medio `30.0`, URL e MD5 uniti con `;`), errore su MD5 alterato con `verify_md5=True` e run con `0` read valide che produce Parquet vuoto valido.
+6. `test_build_dataset_manifest_subset_errors_and_cli_smoke`: verifica esecuzione end-to-end della CLI `python -m preprocessing.conversion --run-ids SYN_RUN_1` e `ValueError` su `run_id` inesistente in `build_dataset_manifest`.
+
+### 4. Ambiente e verifiche eseguite
+
+- Python `3.11.15` (`uv`, `.venv`), `pyarrow 26.0.1`, `duckdb 2.0.1`, `pytest 9.2.0`.
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Test Fase 2 | `uv run pytest tests/test_preprocessing.py -v` | **PASS (6/6)** | Completato in `2.66s`: schemi §4.2.C, QC, paired-end, MD5, 0-valid-reads, equivalenza k-mer e CLI verdi. |
+| Regressione Fase 0 (sandbox) | `uv run pytest tests/test_common.py -k "not test_build_spark_session_local" -v` | **PASS (17/17)** | Nessun contratto condiviso modificato o rotto (`1.13s`). |
+| Test Spark locale Fase 0 | `test_build_spark_session_local_event_log_and_spark_df_check` | **NOT RUN** | Sandbox blocca loopback TCP; `src/common/` non toccato (già PASS in Fase 0). |
+| Smoke test CLI + lettura DuckDB | `uv run python -m preprocessing.conversion --storage-root /tmp/kmer_p2_smoke --dataset-id smoke_dev` + `SELECT run_id, count(*) FROM '.../sequences/run_id=*/*.parquet'` | **PASS** | Output CLI: `Preprocessed 2 run(s) and 3 sample(s)`; DuckDB legge `[('SYN_RUN_1', 7), ('SYN_RUN_2', 5)]` senza opzioni Hive. Cartelle `/tmp` rimosse a fine check. |
+| Dati reali ENA / Tara Oceans | — | **NOT RUN** | Fase 1 (`ingestion/*`) non ancora implementata. |
+
+### 5. Limiti noti e compromessi
+
+- La lettura/scrittura usa `PyArrow` su filesystem locale/POSIX (`./storage`, NFS `/mnt/kmer_storage`, `blobfuse2`); non supporta URI `abfss://` dirette senza mount POSIX.
+- `integration.py` si aspetta che Fase 1 scriva `raw/metadata/ena_samples.json` come lista di dizionari piatti coerenti con le fixture di Fase 0 (o con alias ENA standard `sample_accession`, `lat`, `lon`, `marine_region`, `geographic_location`, `environment_biome`); eventuali formati XML/annidati dovranno essere appiattiti in Fase 1.
+- Nessun filtro qualitativo Phred o lunghezza minima con scarto di read: scelta intenzionale (KISS/YAGNI) per preservare i dati grezzi validi e non introdurre parametri non richiesti.
+- La pipeline rigenera `runs.parquet`, `quality_reports.parquet` e `samples.parquet` a partire da `ingestion_manifest.json` senza merge incrementali sui Parquet preesistenti (idempotente rispetto all'intero manifest).
+- La verifica su dati reali multi-GB di Tara Oceans e la lettura Spark dei Parquet prodotti restano da eseguire dopo Fase 1 e nell'integrazione di Fase 8.
+
+### 6. Domande tipiche per l'orale
+
+1. **Perché il preprocessing usa Python streaming + `ParquetWriter` invece di PySpark?**
+   I file `.fastq.gz` sono compressi con gzip e quindi non splittabili tra più task Spark (un file finisce comunque su un singolo executor). Con Python binario + `ParquetWriter` a chunk si elaborano file da molti GB in RAM costante, senza overhead JVM e producendo Parquet identici per tutti i motori a valle.
+2. **Perché aprite i file FASTQ in modalità binaria (`"rb"`) invece che testuale (`"rt"`)?**
+   Per sommare esattamente i byte decompressi letti (`len(line)` inclusi i terminatori `\n`/`\r\n`), popolando `file_size_uncompressed` in `runs.parquet` e `total_uncompressed_bytes` nel dataset manifest senza dover decomprimere il file una seconda volta.
+3. **Come calcolate il `mean_phred_score` e perché è pesato per base?**
+   In Phred+33 il punteggio di ogni base è `ord(char) - 33` (es. `'I'` = 73 → 40). Usando `sum(quality.encode("ascii")) - 33 * len(quality)` la somma gira in C ed è molto veloce; dividere la somma totale per `total_bases` pesa correttamente read di lunghezze diverse.
+4. **Come gestite basi ambigue (`N`/IUPAC) e read duplicate durante il preprocessing?**
+   Le basi ambigue vengono contate nel campo `ambiguous_bases` del report QC ma **preservate** in `sequence` (rimuoverle unirebbe nucleotidi non adiacenti generando k-mer artificiali); i motori di conteggio spezzano poi la sequenza sulle basi non-`ACGT`. Le read duplicate vengono preservate perché la loro frequenza riflette l'abbondanza biologica (`SPEC.md` §7).
+5. **Come vengono gestiti i run paired-end (`_1.fastq.gz`, `_2.fastq.gz`)?**
+   `conversion.py` raggruppa le voci di `ingestion_manifest.json` per `run_id`: entrambi i file vengono streammati nello stesso `processed/sequences/run_id=<id>/part-0.parquet` e producono una sola riga aggregata in `runs.parquet` e `quality_reports.parquet` (sommando dimensioni, read e basi, e unendo `source_url` e `checksum` con `;`).
+6. **Perché l'MD5 non viene ricalcolato sempre su tutti i file, e che ruolo ha `truncated_reads`?**
+   Fase 1 verifica già l'MD5 al download; ricalcolarlo sempre rileggerebbe inutilmente decine di GB. Viene quindi verificato solo se richiesto (`verify_md5=True`) o se `md5_verified=False` su file non troncati (`truncated_reads is None`), evitando falsi errori sui micro-dataset `dev` creati troncando file ENA.
+7. **Cosa succede se un `.fastq.gz` è corrotto o se un run ha `0` read valide?**
+   Su un `.fastq.gz` corrotto (`BadGzipFile`/`EOFError`/`zlib.error`), la pipeline fallisce subito (`ValueError`) e rimuove il `part-0.parquet` parziale per non lasciare dati corrotti su disco. Se invece un run ha `0` read valide, viene scritto comunque un file Parquet vuoto con lo schema `sequences` corretto e metriche lunghezza/Phred a `0`.
+8. **Perché `sequence_paths` nel dataset manifest contiene percorsi relativi e non assoluti?**
+   Così lo stesso file `processed/datasets/<dataset_id>.json` rimane portabile tra `./storage` in locale e lo storage condiviso Azure (`/mnt/kmer_storage`), risolvendo i path a runtime con `resolve_sequence_paths(manifest, storage_root)`.
 
 ---
 
