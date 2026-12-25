@@ -16,7 +16,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 |---|---|---|---|
 | Setup env | Completato | `21e1396` | `pyproject.toml`, `.python-version`, `uv.lock`, `.gitignore`, `docs/` |
 | **Fase 0** — Foundation, contratti e fixture | Completato | `main` (`4033136`) | 10 file creati, 18/18 test verdi (17 in sandbox + 1 Spark locale) |
-| Fase 1 — Data Ingestion (ENA) | Da fare | — | `ingestion/*` |
+| **Fase 1** — Data Ingestion (ENA) | Completato | `feat/phase-1-ingestion` (`d5b9ff9`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), 7/7 test offline + 1/1 test live ENA verdi |
 | **Fase 2** — Quality & Preprocessing | Completato | `preprocessing` (`4f6cf12`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), 6/6 test verdi |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
 | Fase 4 — FastKmer-Py (+ Numba) | Da fare | — | `src/fastkmer/*` |
@@ -241,6 +241,102 @@ Divisione bilanciata suggerita (basata sull'ownership esclusiva di `MASTER_PLAN.
    Spark scrive sempre campi `nullable=true` in Parquet; controllarlo causerebbe falsi errori. `partitioning=None` verifica lo schema fisico reale (incluso `run_id`, materializzato dentro il file).
 8. **Perché `spark.py` imposta `PYSPARK_PYTHON` e `spark.eventLog.enabled=true`?**
    `PYSPARK_PYTHON` forza gli executor a usare il Python del `.venv` di `uv`. Gli Event Log catturano stage/task/shuffle/spill anche in caso di crash o OOM e alimentano parser metriche (Fase 5) e Spark History Server.
+
+---
+
+## Fase 1 — Data Ingestion (ENA / Tara Oceans)
+
+- **Data:** 2026-12-25
+- **Branch / Commit:** `feat/phase-1-ingestion` (`d5b9ff9`, basato su `87bd8ca`)
+
+### 1. Obiettivo e perimetro
+
+La Fase 1 implementa la pipeline automatizzata di acquisizione dei dati grezzi dal progetto **Tara Oceans** tramite le API dell'European Nucleotide Archive (**ENA**, studi `PRJEB402` e `PRJEB1787`).
+
+- **File di proprietà creati:** `ingestion/__init__.py`, `ingestion/storage.py`, `ingestion/metadata.py`, `ingestion/ena.py`, `tests/test_ingestion.py`. Nessun file di `src/common/` o di altre fasi è stato modificato.
+- **Contratti consumati (sola lettura):** `src/common/config.py` (`load_config`) e `src/common/paths.py` (`ena_runs_path`, `ena_samples_path`, `ingestion_manifest_path`, `join_storage_path`, `ensure_local_dir`).
+- **Artefatti prodotti (`<STORAGE_ROOT>/raw/`):**
+  - `raw/sequences/*.fastq.gz` (single-end o paired-end `_1.fastq.gz`, `_2.fastq.gz`);
+  - `raw/metadata/ena_runs.tsv` (elenco run ENA deduplicato per `run_accession`);
+  - `raw/metadata/ena_samples.json` (metadati ambientali per `sample_id` pronti per Fase 2);
+  - `raw/manifests/ingestion_manifest.json` (registro incrementale conforme a `MASTER_PLAN.md` §4.2.A).
+- **Fuori scope:** parsing/QC dei FASTQ, conversione Parquet (Fase 2) e trasferimento verso Azure (Stage Cloud, predisposto tramite l'hook `transfer_file` / `transfer_fn`).
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Protocollo di download** | Normalizzazione URL ENA `ftp://` o senza schema in `https://` via `requests` | Funziona su reti/firewall dove FTP passivo viene bloccato ed evita dipendenze extra (`ftplib`) | Client FTP dedicato |
+| **Integrità e sicurezza su disco** | Scrittura su file temporaneo `.part` + verifica MD5 streaming + `replace` atomico | Evita file corrotti o parziali in `raw/sequences/`; in caso di mismatch MD5 cancella `.part` e ritenta | Scrittura diretta sul file finale con controllo MD5 a posteriori |
+| **Micro-slice locale (`max_reads`)** | Decompressione gzip incrementale via `zlib.decompressobj(16 + zlib.MAX_WBITS)` e ricompressione delle sole prime `max_reads * 4` righe | Permette di creare dataset `dev` reali da pochi MB in pochi secondi senza scaricare archivi da GB sul PC locale | Scaricare l'intero `.fastq.gz` da ENA e troncarlo localmente |
+| **Metadati ambientali Tara Oceans** | Query batch su ENA Portal API (`result=sample`, lotti da 50) + fallback batch su ENA Browser XML | Dalla verifica live su `PRJEB1787` è emerso che il Portal JSON restituisce vuoti `temperature` e `collection_date`, presenti invece nei tag XML `Temperature` ed `Event Date/Time Start` | Usare solo il Portal API (perdendo temperatura e data di campionamento per la dashboard genomica) |
+| **Idempotenza e ripresa** | Salvataggio atomico di `ingestion_manifest.json` dopo ogni file trasferito + controllo `is_already_ingested` | Un run interrotto riprende senza riscaricare file già verificati; file completi verificati soddisfano anche richieste slice | Salvare il manifest solo a fine pipeline |
+| **Gancio Stage Cloud Azure** | Funzione isolata `transfer_file(...)` in `ingestion/storage.py` iniettabile via parametro `transfer_fn` in `ingest_from_ena` | Sostituibile in una riga dallo Stage Cloud senza toccare logica ENA né introdurre classi astratte/factory (`AGENTS.md` §4) | Gerarchia `StorageBackend` con sottoclassi `LocalBackend` / `AzureBackend` |
+
+### 3. Dettaglio dei file creati / modificati
+
+#### `ingestion/__init__.py`
+Contiene la sola docstring di package per mantenere gli import leggeri.
+
+#### `ingestion/storage.py`
+Gestisce il trasferimento fisico e il manifest incrementale:
+- `normalize_download_url(source_url)`: converte URL FTP o senza schema in HTTPS.
+- `compute_md5(path)`: calcola l'MD5 esadecimale a chunk da 64 KB.
+- `transfer_file(source_url, dest_path, expected_md5=None, max_reads=None, ...)`: esegue download atomico (`.part` -> rename), retry con backoff lineare, verifica MD5 per download completi (`md5_verified=True`, `truncated_reads=None`) oppure troncamento streaming gzip via `zlib` (`md5_verified=False`, `truncated_reads=<N>`).
+- `load_ingestion_manifest`, `save_ingestion_manifest` (scrittura atomica `.json.tmp` -> rename), `is_already_ingested`, `upsert_manifest_entry`, `utc_now_iso`.
+
+#### `ingestion/metadata.py`
+Gestisce i metadati ambientali dei campioni ENA:
+- `normalize_sample_record(raw, fallback_sample_id=None)`: normalizza token mancanti (`""`, `"not collected"`, `"missing"`, `"NA"`, ecc.) in `None`, estrae valori numerici anche in presenza di unità (`"5 m"`, `"14.5 C"`), rimuove virgolette spurie da `ocean`.
+- `fetch_sample_metadata(sample_ids, ...)`: interroga ENA Portal API (`result=sample`, batch da 50) indicizzando sia `sample_accession` sia `secondary_sample_accession`, arricchisce i campi mancanti tramite `_enrich_from_ena_xml` (`https://www.ebi.ac.uk/ena/browser/api/xml/<ids>`) usando `xml.etree.ElementTree` della stdlib e garantisce una voce per ogni `sample_id` richiesto anche se assente su ENA.
+- `save_sample_metadata(samples, storage_root)`: merge deduplicato per `sample_id` in `raw/metadata/ena_samples.json`.
+
+#### `ingestion/ena.py`
+Orchestra discovery, selezione e download da ENA:
+- `fetch_project_runs(project_accession, ...)`: interroga `https://www.ebi.ac.uk/ena/portal/api/filereport` in formato TSV, filtrando i run privi di `fastq_ftp`.
+- `save_runs_tsv(runs, storage_root)`: merge deduplicato per `run_accession` in `raw/metadata/ena_runs.tsv`.
+- `expand_run_files(run)`: gestisce run single-end e **paired-end** splittando `fastq_ftp`, `fastq_bytes` e `fastq_md5` su `;` con controllo esplicito di coerenza delle lunghezze.
+- `select_runs(runs, run_ids=None, max_runs=2, max_file_bytes=None)`: seleziona run espliciti oppure i `max_runs` più piccoli ordinati per byte compressi crescenti.
+- `ingest_from_ena(...)` e CLI `main()` (`uv run python -m ingestion.ena --projects PRJEB1787 --max-runs 2 --max-reads 2000`).
+
+#### `tests/test_ingestion.py`
+Suite `pytest` da **8 test** (7 offline con HTTP mockato + 1 test live `@pytest.mark.network`):
+- Normalizzazione URL, espansione paired-end `;` ed errore su mismatch numero MD5.
+- Selezione run espliciti, filtrati per dimensione e ordinamento smallest-first.
+- Normalizzazione metadati con valori mancanti, campione assente e arricchimento da XML ENA.
+- Mismatch MD5 persistente (retry + pulizia di file target e `.part`) e mismatch transitorio recuperato al secondo tentativo.
+- Troncamento streaming `max_reads` con chunk piccoli (verifica decompressione e numero esatto di righe FASTQ).
+- Flusso completo paired-end + idempotenza incrementale (secondo run con `0` download e `2` skip).
+- Iniezione di `transfer_fn` personalizzato per verificare il gancio Stage Cloud Azure.
+- Test live `@pytest.mark.network` su `PRJEB1787` (`max_runs=1`, `max_reads=20`) con controllo manifest §4.2.A e decompressione FASTQ reale.
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Test unitari offline (HTTP mockato) | `.venv\Scripts\pytest.exe -v -m "not network" tests/test_ingestion.py` | **PASS (7/7)** | 2.76s, zero chiamate di rete. |
+| Test live ENA (micro-slice reale) | `.venv\Scripts\pytest.exe -v -m network tests/test_ingestion.py` | **PASS (1/1)** | 43.44s su `PRJEB1787` (20 read reali decompresse e verificate con header `@`/`+`). |
+| Verifica live arricchimento XML | `.venv\Scripts\python.exe -c "from ingestion.metadata import fetch_sample_metadata; ..."` | **PASS** | `SAMEA2591098`: `temperature=15.194062`, `collection_date=2009-11-18`, `depth=55.0`. |
+| Pulizia file e ownership | `git status -u` | **PASS** | Solo i 5 file di Fase 1 + aggiornamento log. |
+| Download dataset `dev` in `./storage` | `uv run python -m ingestion.ena --projects PRJEB1787 --max-runs 2 --max-reads 2000` | **NOT RUN** | Rimandato a quando si popola `./storage` per i test E2E. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Scoperta e fix su metadati reali ENA:** durante la verifica live su `PRJEB1787` è emerso che l'API `portal/api/search` lascia vuoti `temperature` e `collection_date` per i campioni Tara Oceans. Risolto aggiungendo il fallback batch sull'endpoint XML ufficiale ENA (`browser/api/xml`), verificato live su `SAMEA2591098`.
+- **Stringhe `ocean` grezze:** ENA restituisce descrizioni verbosi come `(search radius=5 degree) Marine Ecoregion:Adriatic Sea (MRGID:3314)...`; la Fase 1 salva il dato pulito dalle virgolette senza interpretazioni arbitrarie, demandando la normalizzazione semantica alla Fase 2 (`preprocessing/integration.py`).
+- **Verifica MD5 in modalità `max_reads`:** troncando lo stream gzip ai primi `max_reads`, il checksum MD5 dell'archivio completo remoto non può coincidere; il manifest registra esplicitamente `md5_verified=False` e `truncated_reads=<N>` per trasparenza verso la Fase 2.
+- **Test live su archivio completo:** la verifica live è stata eseguita sullo slice da 20 read per evitare download di GB in ambiente di sviluppo; il percorso full-download con verifica MD5 è coperto dai test offline.
+
+### 6. Domande tipiche per l'orale
+
+- **Come gestite il download incrementale evitando file corrotti o duplicati?**
+  Ogni file viene scaricato su un file temporaneo `.part`, verificato con MD5 (in modalità completa) e spostato atomicamente sul path definitivo solo a verifica superata; il manifest `ingestion_manifest.json` viene aggiornato dopo ogni file. Al rilancio, `is_already_ingested` verifica presenza, dimensione e stato nel manifest e salta i file già acquisiti.
+- **Perché in modalità `max_reads` non scaricate prima l'intero `.fastq.gz`?**
+  I run Tara Oceans possono pesare diversi GB ciascuno. Decomprimendo lo stream HTTP al volo con `zlib.decompressobj` e chiudendo la connessione dopo `max_reads * 4` righe, si trasferiscono solo pochi MB per costruire un micro-dataset `dev` reale.
+- **Come si collega la Fase 1 al futuro trasferimento su Azure senza riscrivere il client ENA?**
+  Tutta la logica di trasferimento è isolata in `ingestion/storage.py` (`transfer_file`) e passata tramite parametro `transfer_fn` a `ingest_from_ena`. Nello Stage Cloud basterà passare `ingestion/azure_transfer.py` mantenendo invariati discovery, metadati, paired-end e manifest.
+- **Come gestite i run paired-end di ENA?**
+  ENA restituisce i due file concatenati con `;` nei campi `fastq_ftp`, `fastq_bytes` e `fastq_md5`. `expand_run_files` li separa verificando che le lunghezze coincidano e produce due voci distinte nel manifest (`_1.fastq.gz` e `_2.fastq.gz`) legate allo stesso `run_id` e `sample_id`.
 
 ---
 
