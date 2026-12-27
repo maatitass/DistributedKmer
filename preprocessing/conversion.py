@@ -66,13 +66,16 @@ def _compute_file_md5(file_path: Path) -> str:
 
 
 def _should_verify_md5(entry: dict, verify_md5: bool) -> bool:
-    """Verify MD5 when explicitly requested, or when an untruncated file is unverified."""
+    """Verify MD5 for full files when requested or not yet verified during ingestion.
+
+    Truncated dev slices cannot match the remote full-archive MD5 and are skipped.
+    """
+    if entry.get("truncated_reads") is not None:
+        return False
     expected = entry.get("md5_expected")
     if not expected:
         return False
-    if verify_md5:
-        return True
-    return entry.get("md5_verified") is False and entry.get("truncated_reads") is None
+    return verify_md5 or entry.get("md5_verified") is False
 
 
 def _write_parquet_rows(
@@ -138,11 +141,12 @@ def convert_run_to_parquet(
                 f"Raw FASTQ file for run '{run_id}' not found: {file_path}"
             )
         if _should_verify_md5(entry, verify_md5):
+            expected_md5 = str(entry["md5_expected"]).strip().lower()
             actual_md5 = _compute_file_md5(file_path)
-            if actual_md5 != entry["md5_expected"]:
+            if actual_md5 != expected_md5:
                 raise ValueError(
                     f"MD5 mismatch for '{file_path}': "
-                    f"expected {entry['md5_expected']}, got {actual_md5}"
+                    f"expected {expected_md5}, got {actual_md5}"
                 )
         resolved_files.append((entry, file_path))
 

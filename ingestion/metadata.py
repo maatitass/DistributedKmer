@@ -78,12 +78,9 @@ def normalize_sample_record(raw: dict, fallback_sample_id: str | None = None) ->
     if not sample_id:
         raise ValueError(f"Sample record missing sample_accession: {raw!r}")
 
-    ocean = (
-        _clean_text(raw.get("marine_region"))
-        or _clean_text(raw.get("location"))
-        or _clean_text(raw.get("country"))
-        or _clean_text(raw.get("environment_feature"))
-    )
+    # Only use named geographic/marine regions; ENA 'location' holds lat/lon
+    # coordinates and 'environment_feature' holds water-layer descriptors.
+    ocean = _clean_text(raw.get("marine_region")) or _clean_text(raw.get("country"))
 
     return {
         "sample_id": sample_id,
@@ -129,10 +126,19 @@ def _enrich_from_ena_xml(
             continue
 
         for sample_el in root.findall(".//SAMPLE"):
-            acc = _clean_text(sample_el.attrib.get("accession"))
-            if not acc or acc not in by_id:
+            candidate_ids = [
+                _clean_text(sample_el.attrib.get("accession")),
+                _clean_text(sample_el.findtext("./IDENTIFIERS/PRIMARY_ID")),
+                _clean_text(sample_el.findtext("./IDENTIFIERS/SECONDARY_ID")),
+                *[
+                    _clean_text(ext.text)
+                    for ext in sample_el.findall("./IDENTIFIERS/EXTERNAL_ID")
+                ],
+            ]
+            matched_id = next((cid for cid in candidate_ids if cid and cid in by_id), None)
+            if matched_id is None:
                 continue
-            rec = by_id[acc]
+            rec = by_id[matched_id]
             attrs = {
                 (a.findtext("TAG") or "").strip().lower(): _clean_text(a.findtext("VALUE"))
                 for a in sample_el.findall(".//SAMPLE_ATTRIBUTE")

@@ -226,6 +226,45 @@ def test_sample_metadata_handles_missing_fields_and_missing_samples() -> None:
     assert samples[1]["ocean"] is None
     assert samples[1]["latitude"] is None
 
+    # Coordinate 'location' and 'environment_feature' must not pollute 'ocean',
+    # and XML enrichment must match by EXTERNAL_ID / SECONDARY_ID as well.
+    coord_rec = normalize_sample_record(
+        {
+            "sample_accession": "SAMEA999",
+            "marine_region": "",
+            "location": "13.0023 S 95.9759 W",
+            "environment_feature": "surface water layer (ENVO:00002042)",
+        }
+    )
+    assert coord_rec["ocean"] is None
+
+    ext_xml = (
+        "<SAMPLE_SET><SAMPLE accession='ERS999'>"
+        "<IDENTIFIERS><PRIMARY_ID>ERS999</PRIMARY_ID>"
+        "<EXTERNAL_ID namespace='BioSample'>SAMEA999</EXTERNAL_ID></IDENTIFIERS>"
+        "<SAMPLE_ATTRIBUTES>"
+        "<SAMPLE_ATTRIBUTE><TAG>Marine Region</TAG><VALUE>Adriatic Sea</VALUE></SAMPLE_ATTRIBUTE>"
+        "<SAMPLE_ATTRIBUTE><TAG>Temperature</TAG><VALUE>18.5</VALUE></SAMPLE_ATTRIBUTE>"
+        "</SAMPLE_ATTRIBUTES></SAMPLE></SAMPLE_SET>"
+    )
+
+    def ext_router(url: str, params: dict | None) -> _FakeResponse:
+        if url.startswith(ENA_BROWSER_XML_URL):
+            return _FakeResponse(text=ext_xml)
+        return _FakeResponse(
+            json_data=[
+                {
+                    "sample_accession": "SAMEA999",
+                    "location": "13.0023 S 95.9759 W",
+                    "marine_region": "",
+                }
+            ]
+        )
+
+    ext_samples = fetch_sample_metadata(["SAMEA999"], session=_FakeSession(ext_router))  # type: ignore[arg-type]
+    assert ext_samples[0]["ocean"] == "Adriatic Sea"
+    assert ext_samples[0]["temperature"] == 18.5
+
 
 # --- MD5 Verification, Retry & Truncation ---
 
@@ -291,6 +330,30 @@ def test_transfer_file_truncated_max_reads_produces_valid_fastq_gz(tmp_path: Pat
     assert len(lines) == 12
     assert lines[0] == "@slice_1"
     assert lines[8] == "@slice_3"
+
+    # Multi-member (concatenated / BGZF-like) gzip streams must continue past member 1.
+    member1, _ = _make_fastq_gz_bytes("m1", 3)
+    member2, _ = _make_fastq_gz_bytes("m2", 3)
+    multi_payload = member1 + member2
+    multi_session = _FakeSession(lambda url, params: _FakeResponse(content=multi_payload))
+    multi_dest = tmp_path / "multi_slice.fastq.gz"
+
+    multi_res = transfer_file(
+        "ftp.example/multi.fastq.gz",
+        multi_dest,
+        expected_md5=hashlib.md5(multi_payload).hexdigest(),
+        max_reads=5,
+        chunk_size=32,
+        session=multi_session,  # type: ignore[arg-type]
+    )
+    assert multi_res["md5_verified"] is False
+    assert multi_res["truncated_reads"] == 5
+    with gzip.open(multi_dest, "rt", encoding="utf-8") as handle:
+        multi_lines = handle.read().splitlines()
+    assert len(multi_lines) == 20
+    assert multi_lines[0] == "@m1_1"
+    assert multi_lines[12] == "@m2_1"
+    assert multi_lines[16] == "@m2_2"
 
 
 # --- Full Incremental Ingestion & Paired-End Flow ---

@@ -4,6 +4,7 @@ from collections.abc import Iterable
 import json
 import math
 from pathlib import Path
+import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -22,9 +23,14 @@ _MISSING_VALUES: frozenset[str] = frozenset(
         "nan",
         "not collected",
         "not applicable",
+        "not provided",
         "missing",
+        "unknown",
+        "restricted access",
     }
 )
+_SEARCH_RADIUS_RE = re.compile(r"^\(search radius=[^)]*\)\s*", re.IGNORECASE)
+_MRGID_RE = re.compile(r"\s*\(MRGID:[^)]*\)", re.IGNORECASE)
 
 
 def _first_present(raw: dict, keys: tuple[str, ...]) -> object:
@@ -63,6 +69,31 @@ def _clean_float(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _clean_ocean(value: object) -> str | None:
+    """Normalize ENA marine region labels into a concise ocean/sea name.
+
+    For verbose Tara Oceans values like
+    '(search radius=5 degree) Marine Ecoregion:Adriatic Sea (MRGID:3314), ...',
+    keeps the first named region without MRGID annotations.
+    """
+    text = _clean_str(value)
+    if text is None:
+        return None
+    text = text.strip('"').strip()
+    text = _clean_str(text)
+    if text is None:
+        return None
+
+    if "(mrgid:" in text.lower() or text.lower().startswith("(search radius=") or ":" in text:
+        cleaned = _SEARCH_RADIUS_RE.sub("", text)
+        first_region = cleaned.split(",", 1)[0].strip()
+        if ":" in first_region:
+            first_region = first_region.split(":", 1)[1].strip()
+        first_region = _MRGID_RE.sub("", first_region).strip()
+        return _clean_str(first_region)
+    return text
+
+
 def normalize_sample_record(raw: dict) -> dict:
     """Normalize one flat ENA/fixture sample dict to the shared 'samples' schema."""
     if not isinstance(raw, dict):
@@ -74,11 +105,8 @@ def normalize_sample_record(raw: dict) -> dict:
 
     return {
         "sample_id": sample_id,
-        "ocean": _clean_str(
-            _first_present(
-                raw,
-                ("ocean", "marine_region", "geographic_location", "environment_biome"),
-            )
+        "ocean": _clean_ocean(
+            _first_present(raw, ("ocean", "marine_region", "geographic_location"))
         ),
         "latitude": _clean_float(_first_present(raw, ("latitude", "lat"))),
         "longitude": _clean_float(_first_present(raw, ("longitude", "lon"))),

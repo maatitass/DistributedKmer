@@ -90,17 +90,27 @@ def _download_truncated_fastq_gz(
             for chunk in response.iter_content(chunk_size=chunk_size):
                 if not chunk:
                     continue
-                data = decompressor.decompress(chunk)
-                if not data:
-                    continue
-                line_buffer += data
-                while lines_written < target_lines:
-                    nl_idx = line_buffer.find(b"\n")
-                    if nl_idx == -1:
-                        break
-                    gz_out.write(line_buffer[: nl_idx + 1])
-                    line_buffer = line_buffer[nl_idx + 1 :]
-                    lines_written += 1
+                pending = chunk
+                while pending and lines_written < target_lines:
+                    data = decompressor.decompress(pending)
+                    if decompressor.eof:
+                        # Reset decompressor so multi-member / BGZF gzip streams continue cleanly.
+                        pending = decompressor.unused_data
+                        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    else:
+                        pending = b""
+
+                    if not data:
+                        continue
+                    line_buffer += data
+                    while lines_written < target_lines:
+                        nl_idx = line_buffer.find(b"\n")
+                        if nl_idx == -1:
+                            break
+                        gz_out.write(line_buffer[: nl_idx + 1])
+                        line_buffer = line_buffer[nl_idx + 1 :]
+                        lines_written += 1
+
                 if lines_written >= target_lines:
                     break
 

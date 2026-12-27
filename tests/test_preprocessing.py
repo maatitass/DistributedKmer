@@ -143,6 +143,25 @@ def test_integration_reconcile_flat_aliases_and_missing_values(tmp_path):
             "temperature": 19.4,
             "collection_date": "",
         },
+        {
+            "sample_id": "SAMEA2591098",
+            "ocean": "(search radius=5 degree) Marine Ecoregion:Adriatic Sea (MRGID:3314), Marine Ecoregion:Ionian Sea (MRGID:3351)",
+            "latitude": 42.17,
+            "longitude": 17.73,
+            "depth": 55.0,
+            "temperature": 15.19,
+            "collection_date": "2009-11-18",
+        },
+        {
+            "sample_id": "SAMEA2622097",
+            "ocean": None,
+            "environment_biome": "marine biome (ENVO:00000447)",
+            "latitude": -13.0,
+            "longitude": -95.98,
+            "depth": 5.0,
+            "temperature": 25.25,
+            "collection_date": "2011-04-15",
+        },
     ]
     samples_json = tmp_path / "ena_samples.json"
     samples_json.write_text(json.dumps(raw_samples), encoding="utf-8")
@@ -151,7 +170,7 @@ def test_integration_reconcile_flat_aliases_and_missing_values(tmp_path):
         samples_json, required_sample_ids=["ERS100", "ERS300"]
     )
     by_id = {row["sample_id"]: row for row in rows}
-    assert set(by_id) == {"ERS100", "ERS200", "ERS300"}
+    assert set(by_id) == {"ERS100", "ERS200", "ERS300", "SAMEA2591098", "SAMEA2622097"}
 
     assert by_id["ERS100"]["ocean"] == "Indian Ocean"
     assert by_id["ERS100"]["latitude"] == -10.5
@@ -160,6 +179,9 @@ def test_integration_reconcile_flat_aliases_and_missing_values(tmp_path):
     assert by_id["ERS100"]["temperature"] is None
 
     assert by_id["ERS200"]["collection_date"] is None
+    assert by_id["SAMEA2591098"]["ocean"] == "Adriatic Sea"
+    # Missing ocean must stay None rather than falling back to environment_biome.
+    assert by_id["SAMEA2622097"]["ocean"] is None
     # Unmatched required sample gets null environmental fields.
     assert by_id["ERS300"] == {
         "sample_id": "ERS300",
@@ -298,10 +320,20 @@ def test_paired_end_run_aggregation_empty_run_and_md5_check(tmp_path):
     assert qc_row["ambiguous_bases"] == 2
     assert qc_row["mean_phred_score"] == 30.0
 
-    # MD5 mismatch fails fast when verified.
+    # MD5 mismatch fails fast when verified on a full file.
     bad_entries = [dict(entries[0], md5_expected="0" * 32)]
     with pytest.raises(ValueError, match="MD5 mismatch"):
         convert_run_to_parquet("PAIR_1", "SMP_P1", bad_entries, tmp_path, verify_md5=True)
+
+    # Truncated dev slices cannot match full-archive MD5, so verify_md5=True skips them.
+    truncated_entries = [
+        dict(entries[0], md5_expected="0" * 32, md5_verified=False, truncated_reads=1)
+    ]
+    trunc_run, trunc_qc = convert_run_to_parquet(
+        "PAIR_TRUNC", "SMP_P1", truncated_entries, tmp_path, verify_md5=True
+    )
+    assert trunc_run["num_reads"] == 1
+    assert trunc_qc["valid_reads"] == 1
 
     # Zero valid reads still produces an empty schema-valid Parquet file.
     empty_rel = "raw/sequences/EMPTY_1.fastq.gz"
