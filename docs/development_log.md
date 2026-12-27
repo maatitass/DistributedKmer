@@ -16,8 +16,8 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 |---|---|---|---|
 | Setup env | Completato | `21e1396` | `pyproject.toml`, `.python-version`, `uv.lock`, `.gitignore`, `docs/` |
 | **Fase 0** — Foundation, contratti e fixture | Completato | `main` (`4033136`) | 10 file creati, 18/18 test verdi (17 in sandbox + 1 Spark locale) |
-| **Fase 1** — Data Ingestion (ENA) | Completato | `feat/phase-1-ingestion` (`d5b9ff9`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), 7/7 test offline + 1/1 test live ENA verdi |
-| **Fase 2** — Quality & Preprocessing | Completato | `preprocessing` (`4f6cf12`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), 6/6 test verdi |
+| **Fase 1** — Data Ingestion (ENA) | Completato | `main` (`dc4586a`, fix `c81cd1d`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), integrata e verificata live con Fase 2 |
+| **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
 | Fase 4 — FastKmer-Py (+ Numba) | Da fare | — | `src/fastkmer/*` |
 | Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
@@ -488,6 +488,40 @@ Suite `pytest` da **6 casi di test** (`367` righe) eseguiti interamente in `tmp_
    Su un `.fastq.gz` corrotto (`BadGzipFile`/`EOFError`/`zlib.error`), la pipeline fallisce subito (`ValueError`) e rimuove il `part-0.parquet` parziale per non lasciare dati corrotti su disco. Se invece un run ha `0` read valide, viene scritto comunque un file Parquet vuoto con lo schema `sequences` corretto e metriche lunghezza/Phred a `0`.
 8. **Perché `sequence_paths` nel dataset manifest contiene percorsi relativi e non assoluti?**
    Così lo stesso file `processed/datasets/<dataset_id>.json` rimane portabile tra `./storage` in locale e lo storage condiviso Azure (`/mnt/kmer_storage`), risolvendo i path a runtime con `resolve_sequence_paths(manifest, storage_root)`.
+
+---
+
+## Integrazione Fase 1 + Fase 2 — Verifica E2E, Bug Fix & Audit
+
+- **Data:** 2026-12-27
+- **Branch / Commit:** `main` (`dc4586a` merge Fase 1 → `c81cd1d` fix integrazione)
+
+### 1. Obiettivo e perimetro
+
+Dopo il merge della Fase 1 in `main` (`dc4586a`), è stata verificata l'integrazione reale tra `ingestion/` e `preprocessing/` (sia offline che live contro ENA `PRJEB1787`) ed è stato eseguito un audit dei due package rispetto ad `AGENTS.md`.
+
+### 2. Bug individuati e risolti (`c81cd1d`)
+
+| Area | Bug osservato | Fix applicato | File modificati |
+|---|---|---|---|
+| **Metadati `ocean` live ENA** | Su `SAMEA2622097` (live ENA `PRJEB1787`), `marine_region` era vuoto e `ingestion/metadata.py` faceva fallback su `location` (`"13.0023 S 95.9759 W"`, coordinate), bloccando l'arricchimento XML. Inoltre `preprocessing/integration.py` faceva fallback su `environment_biome` (`"marine biome (ENVO:00000447)"`) e non puliva le stringhe ENA verbosi con `MRGID`. | Rimossi fallback impropri su `location`, `environment_feature` ed `environment_biome`; aggiunto match XML su `PRIMARY_ID`/`SECONDARY_ID`/`EXTERNAL_ID`; aggiunto `_clean_ocean` in Fase 2 (es. `(search radius=5 degree) Marine Ecoregion:Adriatic Sea (MRGID:3314), ...` → `"Adriatic Sea"`) e allineati i token mancanti tra le due fasi. | `ingestion/metadata.py`, `preprocessing/integration.py` |
+| **`--verify-md5` su slice troncati** | `preprocessing.conversion --verify-md5` verificava `md5_expected` (MD5 dell'archivio completo remoto) anche sugli slice creati con `--max-reads`, causando sempre `ValueError: MD5 mismatch`. | `_should_verify_md5` salta sempre le voci con `truncated_reads is not None`; confronto MD5 normalizzato in lowercase. | `preprocessing/conversion.py` |
+| **Gzip multi-membro / BGZF con `--max-reads`** | `_download_truncated_fastq_gz` usava un singolo `zlib.decompressobj` senza gestire `eof`/`unused_data`, interrompendo la decompressione alla fine del primo membro gzip (es. archivi BGZF). | Reset del `decompressobj` su `decompressor.eof` continuando sui byte di `unused_data` finché non si raggiungono `max_reads * 4` righe. | `ingestion/storage.py` |
+
+Aggiunti test di regressione mirati in `tests/test_ingestion.py` e `tests/test_preprocessing.py` per tutti e tre i casi.
+
+### 3. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Suite offline (`common`, `ingestion`, `preprocessing`) | `.venv/bin/pytest -v -m "not network" -k "not test_build_spark_session_local_event_log_and_spark_df_check" tests/test_common.py tests/test_ingestion.py tests/test_preprocessing.py` | **PASS (30/30)** | Inclusi i nuovi test di regressione. |
+| E2E live ENA → Preprocessing (`--verify-md5`) | `.venv/bin/python -m ingestion.ena --storage-root /tmp/kmer_live_e2e_fix --projects PRJEB1787 --max-runs 1 --max-reads 50 --query-limit 25` → `.venv/bin/python -m preprocessing.conversion --storage-root /tmp/kmer_live_e2e_fix --dataset-id dev_live --verify-md5` | **PASS** | Run paired-end `ERR599063` (`SAMEA2622097`): `100` read valide, `9272` basi, `7` basi ambigue, Phred medio `38.05`, `ocean=None` (non più coordinate), `temperature=25.2512`, `collection_date="2011-04-15"`, tutti e 4 gli schemi Parquet validi; `/tmp/kmer_live_e2e_fix` rimossa a fine check. |
+| Test Spark locale Fase 0 | `test_build_spark_session_local_event_log_and_spark_df_check` | **NOT RUN** | `src/common/` invariato. |
+
+### 4. Esito audit `AGENTS.md`
+
+- **Conforme** su KISS/YAGNI, struttura piatta e coesa, 0 classi/astrazioni superflue nei moduli di produzione, solo dipendenze già presenti in `pyproject.toml`, codice/commenti/test/commit in inglese, nessuna modifica a `src/common/`, nessuna credenziale esposta, commit atomico con staging selettivo (`c81cd1d`, pushato su `origin/main`).
+- **Nota minore:** in `ingestion/metadata.py`, il blocco `except (requests.RequestException, ET.ParseError): continue` nell'arricchimento XML opzionale salta silenziosamente eventuali errori dell'endpoint XML (accettabile come fallback best-effort).
 
 ---
 
