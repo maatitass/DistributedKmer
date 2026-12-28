@@ -132,6 +132,54 @@ def _download_truncated_fastq_gz(
     return file_size, md5_actual, actual_reads
 
 
+def _download_once(
+    download_url: str,
+    source_url: str,
+    part_path: Path,
+    expected_md5: str | None,
+    max_reads: int | None,
+    *,
+    timeout: int,
+    chunk_size: int,
+    session: requests.Session,
+) -> dict:
+    """Execute one full or truncated transfer attempt into part_path."""
+    if max_reads is None:
+        file_size, md5_actual = _download_full(
+            download_url,
+            part_path,
+            timeout=timeout,
+            chunk_size=chunk_size,
+            session=session,
+        )
+        if expected_md5 and md5_actual != expected_md5:
+            raise ValueError(
+                f"MD5 mismatch for {source_url}: "
+                f"expected {expected_md5}, got {md5_actual}"
+            )
+        return {
+            "file_size_bytes": file_size,
+            "md5_actual": md5_actual,
+            "md5_verified": bool(expected_md5),
+            "truncated_reads": None,
+        }
+
+    file_size, md5_actual, truncated_reads = _download_truncated_fastq_gz(
+        download_url,
+        part_path,
+        max_reads,
+        timeout=timeout,
+        chunk_size=chunk_size,
+        session=session,
+    )
+    return {
+        "file_size_bytes": file_size,
+        "md5_actual": md5_actual,
+        "md5_verified": False,
+        "truncated_reads": truncated_reads,
+    }
+
+
 def transfer_file(
     source_url: str,
     dest_path: str | Path,
@@ -157,6 +205,13 @@ def transfer_file(
     ensure_local_dir(target.parent)
     part_path = target.with_name(target.name + ".part")
     download_url = normalize_download_url(source_url)
+    # EBI/ENA mirrors sometimes close port 443 while serving port 80; allow HTTP fallback
+    # only for FTP/schemeless source URLs (never downgrade an explicit https:// URL).
+    fallback_url = (
+        "http://" + download_url.removeprefix("https://")
+        if download_url.startswith("https://") and not source_url.strip().startswith("https://")
+        else None
+    )
     expected_clean = expected_md5.strip().lower() if expected_md5 else None
 
     own_session = session is None
@@ -166,39 +221,36 @@ def transfer_file(
     try:
         for attempt in range(1, max_retries + 1):
             try:
-                if max_reads is None:
-                    file_size, md5_actual = _download_full(
+                try:
+                    result = _download_once(
                         download_url,
+                        source_url,
                         part_path,
-                        timeout=timeout,
-                        chunk_size=chunk_size,
-                        session=http,
-                    )
-                    if expected_clean and md5_actual != expected_clean:
-                        raise ValueError(
-                            f"MD5 mismatch for {source_url}: "
-                            f"expected {expected_clean}, got {md5_actual}"
-                        )
-                    md5_verified = bool(expected_clean)
-                    truncated_reads = None
-                else:
-                    file_size, md5_actual, truncated_reads = _download_truncated_fastq_gz(
-                        download_url,
-                        part_path,
+                        expected_clean,
                         max_reads,
                         timeout=timeout,
                         chunk_size=chunk_size,
                         session=http,
                     )
-                    md5_verified = False
+                except requests.ConnectionError:
+                    if not fallback_url or download_url == fallback_url:
+                        raise
+                    if part_path.exists():
+                        part_path.unlink()
+                    download_url = fallback_url
+                    result = _download_once(
+                        download_url,
+                        source_url,
+                        part_path,
+                        expected_clean,
+                        max_reads,
+                        timeout=timeout,
+                        chunk_size=chunk_size,
+                        session=http,
+                    )
 
                 part_path.replace(target)
-                return {
-                    "file_size_bytes": file_size,
-                    "md5_actual": md5_actual,
-                    "md5_verified": md5_verified,
-                    "truncated_reads": truncated_reads,
-                }
+                return result
             except (requests.RequestException, ValueError, zlib.error, OSError) as exc:
                 last_error = exc
                 if part_path.exists():

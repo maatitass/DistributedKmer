@@ -308,6 +308,40 @@ def test_transfer_file_md5_mismatch_cleans_up_and_retries(tmp_path: Path) -> Non
     assert res["truncated_reads"] is None
     assert compute_md5(ok_dest) == real_md5
 
+    # HTTPS ConnectionError on an FTP source falls back automatically to HTTP.
+    def https_refused_handler(url: str, params: dict | None) -> _FakeResponse:
+        if url.startswith("https://"):
+            raise requests.ConnectionError("Connection refused on port 443")
+        return _FakeResponse(content=payload)
+
+    fallback_session = _FakeSession(https_refused_handler)
+    fb_dest = tmp_path / "fallback.fastq.gz"
+    fb_res = transfer_file(
+        "ftp://ftp.example/fallback.fastq.gz",
+        fb_dest,
+        expected_md5=real_md5,
+        max_retries=1,
+        session=fallback_session,  # type: ignore[arg-type]
+    )
+    assert [url for url, _ in fallback_session.calls] == [
+        "https://ftp.example/fallback.fastq.gz",
+        "http://ftp.example/fallback.fastq.gz",
+    ]
+    assert fb_res["md5_verified"] is True
+    assert compute_md5(fb_dest) == real_md5
+
+    # Explicit https:// URLs are never downgraded to HTTP.
+    explicit_https = _FakeSession(https_refused_handler)
+    with pytest.raises(RuntimeError, match="Connection refused"):
+        transfer_file(
+            "https://ftp.example/strict.fastq.gz",
+            tmp_path / "strict.fastq.gz",
+            expected_md5=real_md5,
+            max_retries=1,
+            session=explicit_https,  # type: ignore[arg-type]
+        )
+    assert [url for url, _ in explicit_https.calls] == ["https://ftp.example/strict.fastq.gz"]
+
 
 def test_transfer_file_truncated_max_reads_produces_valid_fastq_gz(tmp_path: Path) -> None:
     payload, real_md5 = _make_fastq_gz_bytes("slice", 10)
