@@ -19,7 +19,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 1** — Data Ingestion (ENA) | Completato | `main` (`dc4586a`, fix `c81cd1d`, `8ad053c`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), integrata e verificata live con Fase 2 (fallback HTTP incluso) |
 | **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
-| Fase 4 — FastKmer-Py (+ Numba) | Da fare | — | `src/fastkmer/*` |
+| **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
 | Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
 | Fase 7 — Dashboard (Streamlit + Plotly) | Da fare | — | `dashboard/*` |
@@ -523,6 +523,80 @@ Aggiunti test di regressione mirati in `tests/test_ingestion.py` e `tests/test_p
 
 - **Conforme** su KISS/YAGNI, struttura piatta e coesa, 0 classi/astrazioni superflue nei moduli di produzione, solo dipendenze già presenti in `pyproject.toml`, codice/commenti/test/commit in inglese, nessuna modifica a `src/common/`, nessuna credenziale esposta, commit atomici con staging selettivo (`c81cd1d`, `8ad053c`, pushati su `origin/main`).
 - **Nota minore:** in `ingestion/metadata.py`, il blocco `except (requests.RequestException, ET.ParseError): continue` nell'arricchimento XML opzionale salta silenziosamente eventuali errori dell'endpoint XML (accettabile come fallback best-effort).
+
+---
+
+## Fase 4 — FastKmer-Py (+ Numba)
+
+- **Data:** 2026-12-29
+- **Branch / Commit:** `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`)
+
+### 1. Obiettivo e perimetro
+
+La Fase 4 implementa il motore distribuito **FastKmer-Py** in PySpark, riproduzione semplificata ma fedele dell'algoritmo FastKmer (Ferraro Petrillo et al., 2019), con kernel locali accelerati tramite **Numba** (`@njit(cache=True)`) e fallback Python puro equivalente.
+
+- **File creati (ownership esclusiva):** `src/fastkmer/{__init__.py, encoding.py, canonical.py, signatures.py, superkmers.py, sampling.py, partitioning.py, counting.py, pipeline.py}` e `tests/test_fastkmer.py`. Nessuna modifica a `src/common/`, `ingestion/`, `preprocessing/` o `configs/`.
+- **Contratti consumati / prodotti (`MASTER_PLAN.md` §4.2–4.3):**
+  - *Consuma:* `sequence_paths: list[str]` (Parquet `processed/sequences/run_id=<id>/`) e helper condivisi `src/common/{config.py, spark.py}`.
+  - *Produce:* Parquet `(kmer: string, count: int64)` + dict di ritorno standard `{"total_kmers", "distinct_kmers", "output_path", "spark_app_id", "extra_timings": {"jit_warmup_sec", "sampling_time_sec"}}`.
+- **Fuori scope:** CLI standalone in `pipeline.py` (spetta a `main.py` in Fase 8), conteggi per-sample, benchmark suite completa e modifica agli altri motori.
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Lunghezza signature `m`** | `m: int \| None = None` con default adattivo (`7` se `k >= 8`, altrimenti `max(1, k - 1)`); `ValueError` se `m` esplicito è fuori `[1, k]` | Funziona subito anche con fixture piccole (`k=5`) o `k=1` senza nascondere errori del chiamante | Default fisso `m=7` o clamp silenzioso `min(m, k)` |
+| **Shuffle e memoria per signature** | Batching locale per `sig_id` per partizione (soglia flush `16 MB`) → singolo shuffle `repartitionAndSortWithinPartitions` → conteggio streaming via `itertools.groupby` | Riduce drasticamente i record nello shuffle, garantisce un solo shuffle ed elabora una sola signature alla volta in RAM | `groupByKey` o emissione di un record per singolo super-k-mer |
+| **Conteggio locale per bin** | Array `uint64` estratti con rolling 2-bit → `np.sort` in-place + run-length counting lineare (`@njit` / fallback Python) | Zero overhead di hash table Python/dict sui k-mer, decodifica `uint64 -> str` solo per i k-mer distinti | `dict` Python / `numba.typed.Dict` su tutti i k-mer |
+| **Totali in output** | Singola aggregazione post-write sul Parquet (`sum(count)`, `count(*)`) | Sempre esatta anche in caso di task retry e compatibile con `abfss://` senza `collect()` dell'output | Spark Accumulator (rischio doppio conteggio con retry) |
+| **Warmup JIT Numba** | `@njit(cache=True)` sui kernel top-level + warmup su driver e mini-job sui worker quando `warmup_jit=True` | Isola correttamente `jit_warmup_sec` sia in locale sia sui worker del cluster Azure | Warmup solo sul driver |
+| **Hash deterministico e fallback LPT** | SplitMix64 in aritmetica Python `int` a 64 bit | Cross-process deterministico e distribuzione uniforme anche per `num_partitions` potenza di 2 | `hash()` nativo Python (randomizzato via `PYTHONHASHSEED`) |
+| **Caching dell'RDD di input** | Nessuna `.cache()` tra sampling e Stage 1 | Evita pressione RAM / OOM sui dataset grandi (due scan Parquet puliti) | `.cache()` sull'intero RDD di input |
+
+### 3. Dettaglio dei file creati / modificati
+
+- `src/fastkmer/__init__.py`: sola docstring di package (nessun import eager di Numba/PySpark).
+- `src/fastkmer/encoding.py`: validazione `validate_k` (`1 <= k <= 31`) e `resolve_m`, codifica `A=0, C=1, G=2, T=3` (`-1` per non-ACGT), decodifica scalare/vettorizzata (`decode_kmers_batch`) e packing binario 4 basi/byte MSB-first (`pack_2bit_slice_njit` / `_py`, `unpack_superkmer_2bit`).
+- `src/fastkmer/canonical.py`: `reverse_complement_2bit_njit` / `_py` e `canonical_2bit_njit` / `_py` in aritmetica `uint64` esplicita (`2 * k <= 62` bit).
+- `src/fastkmer/signatures.py`: filtro validità KMC2 (per `m >= 3` esclude prefissi `AAA`/`ACA` e `AA` in posizione `>= 1`), bit rank `INVALID_SIG_FLAG = 1 << 62` e calcolo `compute_segment_signatures_njit` / `_py` con deque monotonica `O(L)` garantendo invarianza sotto reverse complement.
+- `src/fastkmer/superkmers.py`: split su basi ambigue (`< 0`), raggruppamento run contigui con uguale signature (`extract_superkmers_ranges_njit` / `_py`) e batching locale `batch_superkmers_from_sequences` con formato `[uint32_le length][packed_bytes]` e flush cap a `16 MB`.
+- `src/fastkmer/sampling.py`: `count_signature_weights_local` (senza bit-packing) e `sample_signature_weights` (`sample(False, sample_fraction, seed=42)` + merge sul driver, zero shuffle).
+- `src/fastkmer/partitioning.py`: `deterministic_sig_hash` (SplitMix64), `hash_partition`, `build_lpt_partition_map` (`heapq` min-load con tie-break deterministico), `assign_partition` con fallback deterministico per signature non viste e `make_partition_func` picklable (cattura solo primitive e handle `Broadcast`).
+- `src/fastkmer/counting.py`: ricostruzione rolling 2-bit a 2 passaggi da blob impacchettati (`extract_canonical_kmers_from_blob_njit` / `_py`), ordinamento in-place + run-length (`count_sorted_u64_njit` / `_py`), `count_signature_bin` e `count_partition_bins` via `itertools.groupby`.
+- `src/fastkmer/pipeline.py`: `warmup_numba_kernels`, `_warmup_worker_partition` e `run_kmer_count` conforme a `MASTER_PLAN.md` §4.3 (gestione ownership `SparkSession`, `unpersist()` del broadcast in `finally`, scrittura Parquet con schema esplicito `(kmer: string, count: int64)` e aggregazione post-write).
+- `tests/test_fastkmer.py`: 49 test (37 unitari puri + 12 PySpark/validazione), inclusa integrazione Fase 2 → Fase 4.
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Test unitari puri (offline, sandbox) | `.venv/bin/pytest -v tests/test_fastkmer.py -k "not spark"` | **PASS (37/37)** | 1.03s; encoding, `k=31` estremi, KMC2, invarianza revcomp, conservazione super-k-mer, multi-flush, LPT, blob corrotti, parità Numba/Python. |
+| Suite completa Fase 4 (con Spark `local[*]`) | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 .venv/bin/pytest -v tests/test_fastkmer.py` | **PASS (49/49)** | 12.64s (loopback fuori sandbox); 4 combinazioni `(numba on/off, lpt/hash)`, `k=1, 3, 5, 21, 31`, `SYN_RUN_3` (0 k-mer), `warmup_jit`, validazione input e integrazione Fase 2 → Fase 4. |
+| Regressione Fasi 0, 1 e 2 | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 .venv/bin/pytest -v -m "not network" tests/test_common.py tests/test_ingestion.py tests/test_preprocessing.py` | **PASS (31/31)** | 8.35s, incluso `test_build_spark_session_local_event_log_and_spark_df_check`. |
+| E2E reale Tara Oceans `dev` (`k=21`) + re-preprocessing Fase 2 | `run_preprocessing_pipeline` su copia di `storage/raw` + `run_kmer_count` in 5 configurazioni su `/tmp/fastkmer_real_e2e` (poi rimosso) | **PASS (5/5)** | `ERR599063`/`ERR599067`: `80` read, `7619` basi, `5915` totali / `5644` distinti identici a `count_kmers_reference` e schema valido. Tempi: `orig_lpt_numba` `3.810s` (`jit=1.261s`, `sample=0.275s`), `orig_lpt_py` `0.763s`, `orig_hash_numba` `0.462s`, `orig_hash_py` `0.575s`, `fresh_p2_lpt_numba` `0.677s` (`jit=0.072s`, `sample=0.077s`). |
+| Cluster Azure / dataset multi-GB | — | **NOT RUN** | Previsto in Fase 5 e Stage Cloud. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Refactoring `AGENTS.md` (`1dba76e`):** rimossi 153 netti di duplicazione (`91 ins / 244 del`) usando `.py_func` sui kernel `@njit(cache=True)` foglia e `np.unique(kmers, return_counts=True)` in `counting.py`; collegate direttamente le costanti `INVALID_SIG_FLAG`/`SIG_VALUE_MASK` in `signatures.py`; rimosse validazioni ridondanti dagli hot loop (`validate_k`, `_validate_num_partitions`, `pack_superkmer_2bit`) e il warmup inutilizzato di `canonical_2bit_njit` in `pipeline.py`. Dopo il refactoring: `37/37` unitari puri (`3.42s`), `49/49` suite Spark (`16.89s`), `31/31` regressione Fasi 0–2 (`11.22s`) e `4/4` run reali su `dev` (`k=21`, `5915` totali / `5644` distinti, `5386` singleton = `95.43%`, istogramma `{1: 5386, 2: 245, 3: 13}`).
+- **NumPy 2.4 `uint64` vs Python `int`:** tutti i `sig_id` usati come chiavi dizionario, RDD key o in `deterministic_sig_hash` sono convertiti esplicitamente a `int(...)` per evitare `OverflowError` e problemi di pickle.
+- **Bug di test corretti durante l'implementazione:** aspettativa errata sul bilanciamento LPT in `test_lpt_balance_determinism_and_unseen_fallback` (l'algoritmo trova `[110, 110, 120]`, migliore di `[100, 120, 120]`); nome parametro `dataset_description` e lettura per-directory in `pq.read_table` nel test di integrazione Fase 2 → Fase 4. Nessun bug nel codice di `src/fastkmer/`.
+- **Micro-stage aggiuntivo post-write:** `sum(count)` e `count(*)` leggono il Parquet scritto aggiungendo un piccolo stage Spark nei log di Fase 5, in cambio di esattezza garantita sotto task retry.
+- **Overhead su micro-dataset:** su `dev` (80 read) il costo di warmup/chiamata Numba e Spark domina il tempo totale; il beneficio algoritmico di super-k-mer, 2-bit, Numba e LPT emergerà sui dataset `Small`/`Medium`/`Large` in Fase 5 / Azure.
+- **Sandbox macOS:** i test Spark `local[*]` richiedono loopback TCP fuori sandbox; i test unitari puri girano interamente in sandbox.
+
+### 6. Domande tipiche per l'orale
+
+1. **Perché la codifica 2-bit (`A=00, C=01, G=10, T=11`) permette di canonicalizzare confrontando due interi?**
+   L'ordine numerico big-endian in `uint64` coincide con l'ordine lessicografico `A < C < G < T`. Per `1 <= k <= 31`, `2 * k <= 62` bit entrano senza overflow in un `uint64`, quindi `min(fwd, rev)` equivale esattamente a `min(kmer, revcomp(kmer))`.
+2. **Come garantite che un k-mer e il suo reverse complement finiscano sempre nella stessa signature?**
+   Le signature KMC2 vengono valutate sugli `m`-mer **canonici**, e un k-mer e il suo reverse complement condividono lo stesso multiset di `m`-mer canonici. Il flag `INVALID_SIG_FLAG = 1 << 62` mette in coda gli `m`-mer esclusi (`AAA`, `ACA`, `AA` interno) senza mai collidere con i 62 bit del valore.
+3. **A cosa servono i super-k-mer e perché basta un solo shuffle con `repartitionAndSortWithinPartitions`?**
+   K-mer consecutivi con la stessa signature vengono fusi in un unico blocco compatto (4 basi/byte), evitando di trasmettere le sovrapposizioni. Ordinando per `sig_id` dentro ciascuna partizione durante lo shuffle, Stage 2 legge una signature alla volta con `itertools.groupby` senza accumulare tutti i conteggi in memoria.
+4. **Come funziona LPT senza uno shuffle extra di sampling?**
+   Il sampling campiona una piccola frazione delle sequenze (default 1%), calcola localmente i pesi `(sig_id -> numero k-mer)` per partizione senza impacchettare bit e li somma sul driver. Lo scheduler LPT (`heapq` min-load) assegna le signature più pesanti alle partizioni meno cariche e distribuisce la mappa via `Broadcast`; le signature mai viste usano un fallback deterministico SplitMix64.
+5. **Perché separare `jit_warmup_sec` e `sampling_time_sec` in `extra_timings`?**
+   Per rispettare `SPEC.md` §18: nei benchmark di Fase 5 il costo una-tantum della compilazione JIT Numba va analizzato separatamente dal tempo di calcolo, mentre il costo del sampling fa parte integrante del tempo totale di FastKmer.
 
 ---
 
