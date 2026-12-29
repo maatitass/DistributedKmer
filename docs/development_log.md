@@ -20,7 +20,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
 | **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
-| **Fase 5** — Benchmark Framework & Metriche | Completato | `feat/phase-5-benchmarks` (`0e717df`, `4a10888`, `6df79d6`) | `benchmarks/*`, `configs/experiments.yaml`, `tests/test_benchmarks.py`; 7/7 test verdi + 87/87 regressione + E2E reale `dev` (`fastkmer` `lpt`/`hash`, `5915`/`5644`) |
+| **Fase 5** — Benchmark Framework & Metriche | Completato | `feat/phase-5-benchmarks` (`0e717df`, `4a10888`, `6df79d6`, fix `576a369`) | `benchmarks/*`, `configs/experiments.yaml`, `tests/test_benchmarks.py`; 7/7 test verdi + 87/87 regressione + E2E reale `dev` (`fastkmer` `lpt`/`hash`, `5915`/`5644`) |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
 | Fase 7 — Dashboard (Streamlit + Plotly) | Da fare | — | `dashboard/*` |
 | Stage Cloud — Azure VM, Spark & Storage | Da fare | — | `infrastructure/*`, `configs/azure.yaml` |
@@ -663,6 +663,7 @@ Throughput misurati: `lpt` `6548.7 B/s`, `2571.6 bases/s`, `1996.5 kmers/s`; `ha
 - **Stage di sampling su micro-dataset:** in `lpt` si osserva 1 stage extra (`sampling.py:64`, `257 ms`) e 2 task extra rispetto ad `hash`; su un dataset da 80 read l'overhead Spark domina, rendendo `lpt` e `hash` quasi identici.
 - **Nessuna modifica a `src/common/`:** il runner riutilizza integralmente `config.py`, `datasets.py`, `paths.py`, `schemas.py` e `spark.py`.
 - **`defaults.m: null` in `configs/experiments.yaml`:** delega al default del motore (`7` per `k >= 8`, altrimenti `max(1, k - 1)`), evitando errori quando si eseguono esperimenti con `k` piccoli.
+- **Fix post-audit (`576a369`):** (1) `_execute_in_subprocess` ora reindirizza `stdout=DEVNULL` e `stderr` su file temporaneo (`stderr.log`) eliminando il rischio di deadlock sui buffer pipe OS da 64 KB (verificato con test stderr da `200 KB`); (2) in `configs/experiments.yaml` (`engine_comparison` e `dataset_scaling`) `duckdb` è separato con `workers: 1, partitions: 1, cluster_config: "duckdb-scaleup"`; (3) `parse_spark_event_log` è stato scomposto in `_handle_stage_event` e `_handle_task_end` per ridurre annidamento e lunghezza. Regressione rieseguita: `4/4` offline (`2.13s`) e `87/87` Fasi 0–5 (`37.96s`).
 
 ### 6. Domande tipiche per l'orale
 
