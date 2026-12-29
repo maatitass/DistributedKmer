@@ -19,7 +19,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 1** — Data Ingestion (ENA) | Completato | `main` (`dc4586a`, fix `c81cd1d`, `8ad053c`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), integrata e verificata live con Fase 2 (fallback HTTP incluso) |
 | **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
 | Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
-| **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
+| **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
 | Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
 | Fase 7 — Dashboard (Streamlit + Plotly) | Da fare | — | `dashboard/*` |
@@ -529,7 +529,7 @@ Aggiunti test di regressione mirati in `tests/test_ingestion.py` e `tests/test_p
 ## Fase 4 — FastKmer-Py (+ Numba)
 
 - **Data:** 2026-12-29
-- **Branch / Commit:** `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`)
+- **Branch / Commit:** `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`)
 
 ### 1. Obiettivo e perimetro
 
@@ -578,6 +578,7 @@ La Fase 4 implementa il motore distribuito **FastKmer-Py** in PySpark, riproduzi
 
 ### 5. Limiti noti, bug risolti e compromessi
 
+- **Refactoring `AGENTS.md` (`1dba76e`):** rimossi 153 netti di duplicazione (`91 ins / 244 del`) usando `.py_func` sui kernel `@njit(cache=True)` foglia e `np.unique(kmers, return_counts=True)` in `counting.py`; collegate direttamente le costanti `INVALID_SIG_FLAG`/`SIG_VALUE_MASK` in `signatures.py`; rimosse validazioni ridondanti dagli hot loop (`validate_k`, `_validate_num_partitions`, `pack_superkmer_2bit`) e il warmup inutilizzato di `canonical_2bit_njit` in `pipeline.py`. Dopo il refactoring: `37/37` unitari puri (`3.42s`), `49/49` suite Spark (`16.89s`), `31/31` regressione Fasi 0–2 (`11.22s`) e `4/4` run reali su `dev` (`k=21`, `5915` totali / `5644` distinti, `5386` singleton = `95.43%`, istogramma `{1: 5386, 2: 245, 3: 13}`).
 - **NumPy 2.4 `uint64` vs Python `int`:** tutti i `sig_id` usati come chiavi dizionario, RDD key o in `deterministic_sig_hash` sono convertiti esplicitamente a `int(...)` per evitare `OverflowError` e problemi di pickle.
 - **Bug di test corretti durante l'implementazione:** aspettativa errata sul bilanciamento LPT in `test_lpt_balance_determinism_and_unseen_fallback` (l'algoritmo trova `[110, 110, 120]`, migliore di `[100, 120, 120]`); nome parametro `dataset_description` e lettura per-directory in `pq.read_table` nel test di integrazione Fase 2 → Fase 4. Nessun bug nel codice di `src/fastkmer/`.
 - **Micro-stage aggiuntivo post-write:** `sum(count)` e `count(*)` leggono il Parquet scritto aggiungendo un piccolo stage Spark nei log di Fase 5, in cambio di esattezza garantita sotto task retry.
