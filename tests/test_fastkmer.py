@@ -2,16 +2,27 @@
 
 from collections import Counter
 import random
+import shutil
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from preprocessing.conversion import run_preprocessing_pipeline
+from src.common.config import load_config
+from src.common.datasets import load_dataset_manifest, resolve_sequence_paths
 from src.common.kmer_utils import (
     assert_kmer_counts_equal,
     canonical_kmer,
     count_kmers_reference,
     reverse_complement,
 )
+from src.common import paths
+from src.common.schemas import get_schema, validate_parquet_schema
+from src.common.spark import build_spark_session
+from src.fastkmer.pipeline import run_kmer_count
+from tests.fixtures.generate_fixtures import generate_all_fixtures
 from src.fastkmer.canonical import (
     canonical_2bit,
     canonical_2bit_py,
@@ -328,3 +339,227 @@ def test_local_counting_empty_edges_and_corrupt_blobs(use_numba):
         extract_canonical_kmers_from_blob(b"\x03\x00\x00\x00\x00", 5, use_numba=use_numba)
     with pytest.raises(ValueError):
         extract_canonical_kmers_from_blob(b"\x08\x00\x00\x00\x00", 5, use_numba=use_numba)
+
+
+# --- pipeline.py (PySpark local[*] E2E & integration) ---
+
+@pytest.fixture(scope="module")
+def spark_session(tmp_path_factory):
+    cfg = load_config()
+    event_log_dir = tmp_path_factory.mktemp("fastkmer_event_logs")
+    spark = build_spark_session(
+        "test-fastkmer",
+        cfg,
+        partitions=4,
+        event_log_dir=event_log_dir,
+    )
+    yield spark
+    spark.stop()
+
+
+def _write_sequences_parquet(path, sequences: list[str]) -> str:
+    rows = [
+        {"read_id": f"r{i}", "run_id": "RUN_EDGE", "sample_id": "S_EDGE", "sequence": seq}
+        for i, seq in enumerate(sequences)
+    ]
+    schema = get_schema("sequences")
+    table = pa.table(
+        {field.name: [row[field.name] for row in rows] for field in schema},
+        schema=schema,
+    )
+    out_file = path / "part-0.parquet"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, out_file)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "use_numba,partitioning",
+    [
+        (True, "lpt"),
+        (False, "lpt"),
+        (True, "hash"),
+        (False, "hash"),
+    ],
+)
+def test_spark_fastkmer_equivalence_all_modes(spark_session, tmp_path, use_numba, partitioning):
+    fixtures = generate_all_fixtures(tmp_path / "storage", k=5)
+    manifest = fixtures["dataset_manifest"]
+    seq_paths = resolve_sequence_paths(manifest, fixtures["storage_root"])
+    out_dir = str(tmp_path / f"out_{use_numba}_{partitioning}")
+
+    result = run_kmer_count(
+        seq_paths,
+        k=5,
+        output_path=out_dir,
+        spark=spark_session,
+        partitions=4,
+        sample_fraction=1.0,
+        partitioning=partitioning,
+        use_numba=use_numba,
+        warmup_jit=use_numba,
+    )
+
+    validate_parquet_schema(out_dir, "kmer_counts")
+    assert_kmer_counts_equal(out_dir, fixtures["global_counts"])
+    assert result["total_kmers"] == sum(fixtures["global_counts"].values())
+    assert result["distinct_kmers"] == len(fixtures["global_counts"])
+    assert result["output_path"] == out_dir
+    assert result["spark_app_id"] == spark_session.sparkContext.applicationId
+
+    timings = result["extra_timings"]
+    if use_numba:
+        assert timings["jit_warmup_sec"] > 0.0
+    else:
+        assert timings["jit_warmup_sec"] == 0.0
+    if partitioning == "hash":
+        assert timings["sampling_time_sec"] == 0.0
+    else:
+        assert timings["sampling_time_sec"] >= 0.0
+
+
+@pytest.mark.parametrize(
+    "k,m",
+    [
+        (1, None),
+        (3, None),
+        (21, None),
+        (31, None),
+        (31, 11),
+    ],
+)
+def test_spark_fastkmer_edge_k_values(spark_session, tmp_path, k, m):
+    rng = random.Random(2026 + k)
+    sequences = [
+        _random_dna(80, rng),
+        "A" * 35,
+        "T" * 35,
+        "ACGT" * 12,
+        "TGCA" * 12,
+        "NN" + _random_dna(40, rng) + "NNN" + _random_dna(35, rng) + "N",
+        "acgtacgtacgt" * 4,
+        "ATG",
+        "ATGATGCA" * 6,
+        "ATGATGCA" * 6,  # duplicate read preserved
+    ]
+    seq_dir = _write_sequences_parquet(tmp_path / "seqs", sequences)
+    out_dir = str(tmp_path / f"out_k{k}_m{m}")
+
+    result = run_kmer_count(
+        [seq_dir],
+        k=k,
+        output_path=out_dir,
+        spark=spark_session,
+        partitions=4,
+        m=m,
+        sample_fraction=0.5,
+        partitioning="lpt",
+        use_numba=True,
+        warmup_jit=False,
+    )
+
+    expected = count_kmers_reference(sequences, k)
+    validate_parquet_schema(out_dir, "kmer_counts")
+    assert_kmer_counts_equal(out_dir, expected)
+    assert result["total_kmers"] == sum(expected.values())
+    assert result["distinct_kmers"] == len(expected)
+
+
+def test_spark_fastkmer_zero_valid_kmers_and_warmup_flags(spark_session, tmp_path):
+    fixtures = generate_all_fixtures(tmp_path / "storage", k=5)
+    run3_dir = paths.run_sequences_dir(fixtures["storage_root"], "SYN_RUN_3")
+
+    out_warm = str(tmp_path / "out_warm")
+    res_warm = run_kmer_count(
+        [run3_dir],
+        k=5,
+        output_path=out_warm,
+        spark=spark_session,
+        partitions=2,
+        sample_fraction=1.0,
+        partitioning="lpt",
+        use_numba=True,
+        warmup_jit=True,
+    )
+    validate_parquet_schema(out_warm, "kmer_counts")
+    assert_kmer_counts_equal(out_warm, {})
+    assert res_warm["total_kmers"] == 0
+    assert res_warm["distinct_kmers"] == 0
+    assert res_warm["extra_timings"]["jit_warmup_sec"] > 0.0
+
+    out_cold = str(tmp_path / "out_cold")
+    res_cold = run_kmer_count(
+        [run3_dir],
+        k=5,
+        output_path=out_cold,
+        spark=spark_session,
+        partitions=2,
+        sample_fraction=1.0,
+        partitioning="hash",
+        use_numba=True,
+        warmup_jit=False,
+    )
+    validate_parquet_schema(out_cold, "kmer_counts")
+    assert res_cold["total_kmers"] == 0
+    assert res_cold["distinct_kmers"] == 0
+    assert res_cold["extra_timings"]["jit_warmup_sec"] == 0.0
+    assert res_cold["extra_timings"]["sampling_time_sec"] == 0.0
+
+
+def test_spark_fastkmer_validation_errors(tmp_path):
+    out_dir = str(tmp_path / "unused")
+    with pytest.raises(ValueError):
+        run_kmer_count([], k=5, output_path=out_dir)
+    with pytest.raises(ValueError):
+        run_kmer_count(["some/path"], k=0, output_path=out_dir)
+    with pytest.raises(ValueError):
+        run_kmer_count(["some/path"], k=5, output_path=out_dir, m=6)
+    with pytest.raises(ValueError):
+        run_kmer_count(["some/path"], k=5, output_path=out_dir, partitioning="round_robin")
+    with pytest.raises(ValueError):
+        run_kmer_count(["some/path"], k=5, output_path=out_dir, sample_fraction=0.0)
+    with pytest.raises(ValueError):
+        run_kmer_count(["some/path"], k=5, output_path=out_dir, partitions=0)
+
+
+def test_spark_fastkmer_phase2_integration_pipeline(spark_session, tmp_path):
+    src_root = tmp_path / "src_fixtures"
+    generate_all_fixtures(src_root, k=5)
+
+    int_root = tmp_path / "int_storage"
+    shutil.copytree(src_root / "raw", int_root / "raw")
+
+    run_preprocessing_pipeline(
+        storage_root=str(int_root),
+        dataset_id="p2_p4_int",
+        dataset_description="Phase 2 to Phase 4 integration test",
+        verify_md5=True,
+    )
+
+    manifest = load_dataset_manifest(paths.dataset_manifest_path(int_root, "p2_p4_int"))
+    seq_paths = resolve_sequence_paths(manifest, int_root)
+
+    sequences = []
+    for seq_path in seq_paths:
+        sequences.extend(
+            pq.read_table(seq_path, columns=["sequence"]).column("sequence").to_pylist()
+        )
+    expected = count_kmers_reference(sequences, k=5)
+
+    out_dir = str(tmp_path / "int_counts")
+    result = run_kmer_count(
+        seq_paths,
+        k=5,
+        output_path=out_dir,
+        spark=spark_session,
+        partitions=4,
+        sample_fraction=1.0,
+        partitioning="lpt",
+        use_numba=True,
+        warmup_jit=False,
+    )
+
+    validate_parquet_schema(out_dir, "kmer_counts")
+    assert_kmer_counts_equal(out_dir, expected)
+    assert result["total_kmers"] == sum(expected.values())
+    assert result["distinct_kmers"] == len(expected)
