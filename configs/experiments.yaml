@@ -1,0 +1,129 @@
+# Experiment suite definitions for benchmarks/runner.py (see SPEC.md §15).
+defaults:
+  repetitions: 3
+  timeout_sec: 1800
+  cleanup_output: true
+  k: 21
+  m: null  # null delegates to engine default (7 when k >= 8, else max(1, k - 1))
+  partitioning_mode: "lpt"
+  use_numba: true
+  sample_fraction: 0.01
+  warmup_jit: true
+
+suites:
+  dev_smoke:
+    repetitions: 1
+    timeout_sec: 180
+    runs:
+      - engine: duckdb
+        dataset_id: dev
+        k: 21
+        partitions: 1
+      - engine: [spark_sql, spark_rdd]
+        dataset_id: dev
+        k: 21
+        partitions: 4
+      - engine: fastkmer
+        dataset_id: dev
+        k: 21
+        m: 7
+        partitioning_mode: [lpt, hash]
+        use_numba: true
+        partitions: 4
+
+  engine_comparison:
+    runs:
+      - engine: [duckdb, spark_sql, spark_rdd, fastkmer]
+        dataset_id: small
+        k: 21
+        workers: 4
+        cores: 16
+        partitions: 16
+
+  dataset_scaling:
+    runs:
+      - engine: [duckdb, spark_sql, spark_rdd, fastkmer]
+        dataset_id: [small, medium, large]
+        k: 21
+        workers: 4
+        cores: 16
+        partitions: 16
+
+  strong_scaling:
+    runs:
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: medium
+        k: 21
+        workers: 1
+        cores: 4
+        partitions: 8
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: medium
+        k: 21
+        workers: 2
+        cores: 8
+        partitions: 16
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: medium
+        k: 21
+        workers: 3
+        cores: 12
+        partitions: 24
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: medium
+        k: 21
+        workers: 4
+        cores: 16
+        partitions: 32
+      # Scale-up DuckDB baselines on VM-1 (4 vCPU) and worker-1 (16 vCPU).
+      - engine: duckdb
+        dataset_id: medium
+        k: 21
+        workers: 1
+        cores: [4, 16]
+        partitions: 1
+        cluster_config: "duckdb-scaleup"
+
+  weak_scaling:
+    runs:
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: small
+        k: 21
+        workers: 1
+        cores: 4
+        partitions: 8
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: small_2x
+        k: 21
+        workers: 2
+        cores: 8
+        partitions: 16
+      - engine: [spark_sql, spark_rdd, fastkmer]
+        dataset_id: small_4x
+        k: 21
+        workers: 4
+        cores: 16
+        partitions: 32
+
+  partitioning:
+    runs:
+      - engine: fastkmer
+        dataset_id: medium
+        k: 21
+        m: [7, 8]
+        partitioning_mode: [lpt, hash]
+        use_numba: [true, false]
+        workers: 4
+        cores: 16
+        partitions: [4, 8, 16, 32]
+
+  stress_test:
+    repetitions: 1
+    timeout_sec: 3600
+    runs:
+      - engine: [fastkmer, spark_sql]
+        dataset_id: [extra_large, stress]
+        k: 21
+        workers: 4
+        cores: 16
+        partitions: 32
