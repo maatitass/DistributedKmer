@@ -274,6 +274,9 @@ def test_experiments_yaml_expansion_dedup_and_cli_dry_run():
     # Non-FastKmer specs must normalize FastKmer-specific fields to None.
     for spec in all_specs:
         assert spec["experiment_id"] == make_experiment_id(spec)
+        if spec["engine"] == "duckdb":
+            assert spec["workers"] == 1
+            assert spec["partitions"] == 1
         if spec["engine"] != "fastkmer":
             assert spec["m"] is None
             assert spec["partitioning_mode"] is None
@@ -508,6 +511,7 @@ def test_subprocess_timeout_and_oom_isolation(tmp_path):
     assert timeout_res["status"] == "TIMEOUT"
     assert "timeout" in timeout_res["error_message"].lower()
 
+    # Write >64 KB to stderr to ensure file redirection prevents pipe deadlocks.
     oom_res = _execute_in_subprocess(
         {"dummy": True},
         timeout_sec=5.0,
@@ -516,7 +520,12 @@ def test_subprocess_timeout_and_oom_isolation(tmp_path):
         worker_cmd=[
             sys.executable,
             "-c",
-            "import sys; sys.stderr.write('java.lang.OutOfMemoryError: Java heap space\\n'); sys.exit(1)",
+            (
+                "import sys; "
+                "sys.stderr.write('x' * 200000 + '\\n'); "
+                "sys.stderr.write('java.lang.OutOfMemoryError: Java heap space\\n'); "
+                "sys.exit(1)"
+            ),
         ],
     )
     assert oom_res["status"] == "OOM"

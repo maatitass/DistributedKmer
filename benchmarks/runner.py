@@ -512,6 +512,7 @@ def _execute_in_subprocess(
         tmp_path = Path(tmp_dir)
         spec_file = tmp_path / "spec.json"
         result_file = tmp_path / "result.json"
+        stderr_file = tmp_path / "stderr.log"
         payload = {**worker_payload, "result_path": str(result_file)}
         _write_json_atomic(spec_file, payload)
 
@@ -526,27 +527,31 @@ def _execute_in_subprocess(
                 str(spec_file),
             ]
         )
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
+        # Redirect stderr to a file and discard stdout to avoid 64 KB pipe deadlocks.
+        with stderr_file.open("w", encoding="utf-8") as stderr_handle:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=stderr_handle
+            )
 
-        while proc.poll() is None:
-            rss = sample_process_tree_rss_mb(proc.pid)
-            if rss > peak_rss_mb:
-                peak_rss_mb = rss
+            while proc.poll() is None:
+                rss = sample_process_tree_rss_mb(proc.pid)
+                if rss > peak_rss_mb:
+                    peak_rss_mb = rss
 
-            if timeout_sec is not None and (time.perf_counter() - start) >= timeout_sec:
-                timed_out = True
+                if timeout_sec is not None and (time.perf_counter() - start) >= timeout_sec:
+                    timed_out = True
+                    _terminate_process_tree(proc.pid)
+                    break
+
+                time.sleep(poll_interval_sec)
+
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
                 _terminate_process_tree(proc.pid)
-                break
+                proc.wait(timeout=5)
 
-            time.sleep(poll_interval_sec)
-
-        try:
-            _, stderr = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            _terminate_process_tree(proc.pid)
-            _, stderr = proc.communicate(timeout=5)
+        stderr = stderr_file.read_text(encoding="utf-8", errors="replace")
 
         if timed_out:
             result = {

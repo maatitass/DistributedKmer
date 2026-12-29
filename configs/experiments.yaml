@@ -33,7 +33,14 @@ suites:
 
   engine_comparison:
     runs:
-      - engine: [duckdb, spark_sql, spark_rdd, fastkmer]
+      - engine: duckdb
+        dataset_id: small
+        k: 21
+        workers: 1
+        cores: 16
+        partitions: 1
+        cluster_config: "duckdb-scaleup"
+      - engine: [spark_sql, spark_rdd, fastkmer]
         dataset_id: small
         k: 21
         workers: 4
@@ -42,7 +49,14 @@ suites:
 
   dataset_scaling:
     runs:
-      - engine: [duckdb, spark_sql, spark_rdd, fastkmer]
+      - engine: duckdb
+        dataset_id: [small, medium, large]
+        k: 21
+        workers: 1
+        cores: 16
+        partitions: 1
+        cluster_config: "duckdb-scaleup"
+      - engine: [spark_sql, spark_rdd, fastkmer]
         dataset_id: [small, medium, large]
         k: 21
         workers: 4

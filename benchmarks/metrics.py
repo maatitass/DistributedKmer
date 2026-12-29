@@ -121,6 +121,94 @@ def _new_stage_state(stage_id: int) -> dict:
     }
 
 
+def _handle_stage_event(event: dict, stages: dict[int, dict]) -> None:
+    info = event.get("Stage Info") or {}
+    raw_stage_id = info.get("Stage ID")
+    if raw_stage_id is None:
+        return
+
+    stage_id = int(raw_stage_id)
+    state = stages.setdefault(stage_id, _new_stage_state(stage_id))
+    if info.get("Stage Name"):
+        state["stage_name"] = str(info["Stage Name"])
+    if info.get("Number of Tasks") is not None:
+        state["num_tasks"] = int(info["Number of Tasks"])
+    if info.get("Submission Time") is not None:
+        state["submission_time"] = int(info["Submission Time"])
+    if info.get("Completion Time") is not None:
+        state["completion_time"] = int(info["Completion Time"])
+
+
+def _handle_task_end(
+    event: dict,
+    stages: dict[int, dict],
+    summary: dict[str, int | float],
+    all_durations: list[int],
+) -> None:
+    raw_stage_id = event.get("Stage ID")
+    stage_state = None
+    if raw_stage_id is not None:
+        stage_id = int(raw_stage_id)
+        stage_state = stages.setdefault(stage_id, _new_stage_state(stage_id))
+        stage_state["task_events"] += 1
+
+    summary["task_count"] += 1
+    task_info = event.get("Task Info") or {}
+    reason = (event.get("Task End Reason") or {}).get("Reason")
+    if bool(task_info.get("Failed")) or (
+        reason is not None and reason != "Success"
+    ):
+        summary["failed_tasks"] += 1
+
+    launch = task_info.get("Launch Time")
+    finish = task_info.get("Finish Time")
+    if (
+        isinstance(launch, (int, float))
+        and isinstance(finish, (int, float))
+        and launch > 0
+        and finish >= launch
+    ):
+        launch_ms = int(launch)
+        finish_ms = int(finish)
+        duration_ms = finish_ms - launch_ms
+        all_durations.append(duration_ms)
+        if stage_state is not None:
+            stage_state["durations"].append(duration_ms)
+            if (
+                stage_state["min_launch"] is None
+                or launch_ms < stage_state["min_launch"]
+            ):
+                stage_state["min_launch"] = launch_ms
+            if (
+                stage_state["max_finish"] is None
+                or finish_ms > stage_state["max_finish"]
+            ):
+                stage_state["max_finish"] = finish_ms
+
+    metrics = event.get("Task Metrics") or {}
+    s_read = metrics.get("Shuffle Read Metrics") or {}
+    remote_read = int(s_read.get("Remote Bytes Read") or 0)
+    local_read = int(s_read.get("Local Bytes Read") or 0)
+    read_total = remote_read + local_read
+
+    s_write = metrics.get("Shuffle Write Metrics") or {}
+    write_total = int(s_write.get("Shuffle Bytes Written") or 0)
+
+    disk_spill = int(metrics.get("Disk Bytes Spilled") or 0)
+    mem_spill = int(metrics.get("Memory Bytes Spilled") or 0)
+
+    summary["shuffle_remote_read_bytes"] += remote_read
+    summary["shuffle_read_bytes"] += read_total
+    summary["shuffle_write_bytes"] += write_total
+    summary["disk_spill_bytes"] += disk_spill
+    summary["memory_spill_bytes"] += mem_spill
+
+    if stage_state is not None:
+        stage_state["shuffle_read_bytes"] += read_total
+        stage_state["shuffle_write_bytes"] += write_total
+        stage_state["disk_spill_bytes"] += disk_spill
+
+
 def parse_spark_event_log(
     log_path: str | Path,
     experiment_id: str,
@@ -154,89 +242,13 @@ def parse_spark_event_log(
                     app_id = event.get("App ID")
                     if isinstance(app_id, str) and app_id:
                         resolved_app_id = app_id
-
             elif event_type in (
                 "SparkListenerStageSubmitted",
                 "SparkListenerStageCompleted",
             ):
-                info = event.get("Stage Info") or {}
-                raw_stage_id = info.get("Stage ID")
-                if raw_stage_id is None:
-                    continue
-                stage_id = int(raw_stage_id)
-                state = stages.setdefault(stage_id, _new_stage_state(stage_id))
-                if info.get("Stage Name"):
-                    state["stage_name"] = str(info["Stage Name"])
-                if info.get("Number of Tasks") is not None:
-                    state["num_tasks"] = int(info["Number of Tasks"])
-                if info.get("Submission Time") is not None:
-                    state["submission_time"] = int(info["Submission Time"])
-                if info.get("Completion Time") is not None:
-                    state["completion_time"] = int(info["Completion Time"])
-
+                _handle_stage_event(event, stages)
             elif event_type == "SparkListenerTaskEnd":
-                raw_stage_id = event.get("Stage ID")
-                stage_state = None
-                if raw_stage_id is not None:
-                    stage_id = int(raw_stage_id)
-                    stage_state = stages.setdefault(stage_id, _new_stage_state(stage_id))
-                    stage_state["task_events"] += 1
-
-                summary["task_count"] += 1
-                task_info = event.get("Task Info") or {}
-                reason = (event.get("Task End Reason") or {}).get("Reason")
-                if bool(task_info.get("Failed")) or (
-                    reason is not None and reason != "Success"
-                ):
-                    summary["failed_tasks"] += 1
-
-                launch = task_info.get("Launch Time")
-                finish = task_info.get("Finish Time")
-                if (
-                    isinstance(launch, (int, float))
-                    and isinstance(finish, (int, float))
-                    and launch > 0
-                    and finish >= launch
-                ):
-                    launch_ms = int(launch)
-                    finish_ms = int(finish)
-                    duration_ms = finish_ms - launch_ms
-                    all_durations.append(duration_ms)
-                    if stage_state is not None:
-                        stage_state["durations"].append(duration_ms)
-                        if (
-                            stage_state["min_launch"] is None
-                            or launch_ms < stage_state["min_launch"]
-                        ):
-                            stage_state["min_launch"] = launch_ms
-                        if (
-                            stage_state["max_finish"] is None
-                            or finish_ms > stage_state["max_finish"]
-                        ):
-                            stage_state["max_finish"] = finish_ms
-
-                metrics = event.get("Task Metrics") or {}
-                s_read = metrics.get("Shuffle Read Metrics") or {}
-                remote_read = int(s_read.get("Remote Bytes Read") or 0)
-                local_read = int(s_read.get("Local Bytes Read") or 0)
-                read_total = remote_read + local_read
-
-                s_write = metrics.get("Shuffle Write Metrics") or {}
-                write_total = int(s_write.get("Shuffle Bytes Written") or 0)
-
-                disk_spill = int(metrics.get("Disk Bytes Spilled") or 0)
-                mem_spill = int(metrics.get("Memory Bytes Spilled") or 0)
-
-                summary["shuffle_remote_read_bytes"] += remote_read
-                summary["shuffle_read_bytes"] += read_total
-                summary["shuffle_write_bytes"] += write_total
-                summary["disk_spill_bytes"] += disk_spill
-                summary["memory_spill_bytes"] += mem_spill
-
-                if stage_state is not None:
-                    stage_state["shuffle_read_bytes"] += read_total
-                    stage_state["shuffle_write_bytes"] += write_total
-                    stage_state["disk_spill_bytes"] += disk_spill
+                _handle_task_end(event, stages, summary, all_durations)
 
     summary["stage_count"] = len(stages)
     if all_durations:
