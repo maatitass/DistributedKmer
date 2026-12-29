@@ -64,14 +64,13 @@ def assign_partition(
     num_partitions: int,
     sig_to_partition: dict[int, int] | None = None,
 ) -> int:
-    """Return the LPT partition if known, otherwise a deterministic hash fallback."""
     _validate_num_partitions(num_partitions)
     sig_key = int(sig_id)
     if sig_to_partition is not None:
         assigned = sig_to_partition.get(sig_key)
         if assigned is not None:
             return assigned
-    return hash_partition(sig_key, num_partitions)
+    return deterministic_sig_hash(sig_key) % num_partitions
 
 
 def make_partition_func(
@@ -89,12 +88,16 @@ def make_partition_func(
 
     if partitioning == "hash":
         def _hash_part(sig_id: int) -> int:
-            return hash_partition(sig_id, num_partitions)
+            return deterministic_sig_hash(sig_id) % num_partitions
 
         return _hash_part
 
     def _lpt_part(sig_id: int) -> int:
-        mapping = sig_to_partition_bc.value if sig_to_partition_bc is not None else None
-        return assign_partition(sig_id, num_partitions, mapping)
+        sig_key = int(sig_id)
+        if sig_to_partition_bc is not None:
+            assigned = sig_to_partition_bc.value.get(sig_key)
+            if assigned is not None:
+                return assigned
+        return deterministic_sig_hash(sig_key) % num_partitions
 
     return _lpt_part

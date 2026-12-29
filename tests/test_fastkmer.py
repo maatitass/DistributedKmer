@@ -25,9 +25,7 @@ from src.fastkmer.pipeline import run_kmer_count
 from tests.fixtures.generate_fixtures import generate_all_fixtures
 from src.fastkmer.canonical import (
     canonical_2bit,
-    canonical_2bit_py,
     reverse_complement_2bit,
-    reverse_complement_2bit_py,
 )
 from src.fastkmer.counting import (
     count_partition_bins,
@@ -55,8 +53,7 @@ from src.fastkmer.partitioning import (
 from src.fastkmer.sampling import count_signature_weights_local
 from src.fastkmer.signatures import (
     compute_kmer_signature,
-    is_valid_signature_2bit_njit,
-    is_valid_signature_2bit_py,
+    is_valid_signature_2bit,
 )
 from src.fastkmer.superkmers import (
     batch_superkmers_from_sequences,
@@ -160,8 +157,8 @@ def test_canonical_and_reverse_complement_2bit(use_numba):
         canon_code = canonical_2bit(code, k, use_numba=use_numba)
         assert decode_kmer_2bit(rc_code, k) == reverse_complement(kmer)
         assert decode_kmer_2bit(canon_code, k) == canonical_kmer(kmer)
-        assert reverse_complement_2bit_py(code, k) == rc_code
-        assert canonical_2bit_py(code, k) == canon_code
+        assert reverse_complement_2bit(code, k, use_numba=False) == rc_code
+        assert canonical_2bit(code, k, use_numba=False) == canon_code
 
 
 # --- signatures.py ---
@@ -173,21 +170,21 @@ def test_kmc2_signature_validity_rules():
     for mmer in invalid_cases:
         code = encode_kmer_2bit(mmer)
         m = len(mmer)
-        assert is_valid_signature_2bit_py(code, m) is False, f"{mmer} should be invalid"
-        assert is_valid_signature_2bit_njit(np.uint64(code), m) is False
+        assert is_valid_signature_2bit(code, m, use_numba=False) is False, f"{mmer} should be invalid"
+        assert is_valid_signature_2bit(code, m, use_numba=True) is False
 
     for mmer in valid_cases:
         code = encode_kmer_2bit(mmer)
         m = len(mmer)
-        assert is_valid_signature_2bit_py(code, m) is True, f"{mmer} should be valid"
-        assert is_valid_signature_2bit_njit(np.uint64(code), m) is True
+        assert is_valid_signature_2bit(code, m, use_numba=False) is True, f"{mmer} should be valid"
+        assert is_valid_signature_2bit(code, m, use_numba=True) is True
 
     # m < 3: all m-mers are valid.
     for mmer in ("A", "C", "G", "T", "AA", "AC", "TT"):
         code = encode_kmer_2bit(mmer)
         m = len(mmer)
-        assert is_valid_signature_2bit_py(code, m) is True
-        assert is_valid_signature_2bit_njit(np.uint64(code), m) is True
+        assert is_valid_signature_2bit(code, m, use_numba=False) is True
+        assert is_valid_signature_2bit(code, m, use_numba=True) is True
 
 
 def test_signature_revcomp_invariance_and_numba_parity():

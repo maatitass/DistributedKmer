@@ -8,14 +8,11 @@ import numpy as np
 
 from src.fastkmer.encoding import (
     encode_sequence_to_2bit,
-    pack_superkmer_2bit,
+    pack_2bit_slice_njit,
     resolve_m,
     validate_k,
 )
-from src.fastkmer.signatures import (
-    compute_segment_signatures_njit,
-    compute_segment_signatures_py,
-)
+from src.fastkmer.signatures import compute_segment_signatures_njit
 
 DEFAULT_FLUSH_BYTES = 16 * 1024 * 1024
 _LEN_HEADER = struct.Struct("<I")
@@ -102,7 +99,7 @@ def extract_superkmers_ranges_py(
         if seg_end - seg_start < k:
             continue
 
-        sigs = compute_segment_signatures_py(bases, seg_start, seg_end, k, m)
+        sigs = compute_segment_signatures_njit.py_func(bases, seg_start, seg_end, k, m)
         num_kmers = int(sigs.shape[0])
         run_start = 0
         current_sig = int(sigs[0])
@@ -175,6 +172,7 @@ def batch_superkmers_from_sequences(
     batches: dict[int, bytearray] = {}
     buffered_bytes = 0
     extractor = extract_superkmers_ranges_njit if use_numba else extract_superkmers_ranges_py
+    packer = pack_2bit_slice_njit if use_numba else pack_2bit_slice_njit.py_func
     pack_header = _LEN_HEADER.pack
 
     for sequence in sequences:
@@ -188,7 +186,7 @@ def batch_superkmers_from_sequences(
             sig_key = int(sig_ids[idx])
             start = int(starts[idx])
             length = int(lengths[idx])
-            packed = pack_superkmer_2bit(bases, start, length, use_numba=use_numba)
+            packed = packer(bases, start, length).tobytes()
 
             buf = batches.get(sig_key)
             if buf is None:

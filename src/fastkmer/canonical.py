@@ -26,44 +26,23 @@ def canonical_2bit_njit(code: np.uint64, k: int) -> np.uint64:
     return code if code <= rc else rc
 
 
-def reverse_complement_2bit_py(code: int, k: int) -> int:
-    """Pure-Python reference for reverse_complement_2bit_njit."""
-    rc = 0
-    x = int(code)
-    for _ in range(k):
-        rc = (rc << 2) | (3 ^ (x & 3))
-        x >>= 2
-    return rc
-
-
-def canonical_2bit_py(code: int, k: int) -> int:
-    """Pure-Python reference for canonical_2bit_njit."""
+def _validate_kmer_code(code: int, k: int) -> int:
+    validate_k(k)
+    if isinstance(code, bool) or not isinstance(code, (int, np.integer)):
+        raise ValueError(f"code must be an integer, got {code!r}.")
     value = int(code)
-    rc = reverse_complement_2bit_py(value, k)
-    return value if value <= rc else rc
+    if not (0 <= value < (1 << (2 * k))):
+        raise ValueError(f"code={value} out of range for k={k}.")
+    return value
 
 
 def reverse_complement_2bit(code: int, k: int, *, use_numba: bool = True) -> int:
-    """Validate inputs and return the reverse complement as a Python int."""
-    validate_k(k)
-    if isinstance(code, bool) or not isinstance(code, (int, np.integer)):
-        raise ValueError(f"code must be an integer, got {code!r}.")
-    value = int(code)
-    if not (0 <= value < (1 << (2 * k))):
-        raise ValueError(f"code={value} out of range for k={k}.")
-    if use_numba:
-        return int(reverse_complement_2bit_njit(np.uint64(value), k))
-    return reverse_complement_2bit_py(value, k)
+    value = _validate_kmer_code(code, k)
+    fn = reverse_complement_2bit_njit if use_numba else reverse_complement_2bit_njit.py_func
+    return int(fn(np.uint64(value), k))
 
 
 def canonical_2bit(code: int, k: int, *, use_numba: bool = True) -> int:
-    """Validate inputs and return the canonical 2-bit k-mer as a Python int."""
-    validate_k(k)
-    if isinstance(code, bool) or not isinstance(code, (int, np.integer)):
-        raise ValueError(f"code must be an integer, got {code!r}.")
-    value = int(code)
-    if not (0 <= value < (1 << (2 * k))):
-        raise ValueError(f"code={value} out of range for k={k}.")
-    if use_numba:
-        return int(canonical_2bit_njit(np.uint64(value), k))
-    return canonical_2bit_py(value, k)
+    value = _validate_kmer_code(code, k)
+    rc = reverse_complement_2bit(value, k, use_numba=use_numba)
+    return value if value <= rc else rc

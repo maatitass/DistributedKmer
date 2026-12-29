@@ -7,7 +7,6 @@ import numpy as np
 
 from src.common.config import load_config
 from src.common.spark import build_spark_session
-from src.fastkmer.canonical import canonical_2bit_njit
 from src.fastkmer.counting import (
     count_partition_bins,
     count_sorted_u64_njit,
@@ -32,7 +31,6 @@ def warmup_numba_kernels() -> None:
     dummy_k = 5
     dummy_m = 3
     bases = encode_sequence_to_2bit("ACGTACGTACGTA")
-    _ = canonical_2bit_njit(np.uint64(27), dummy_k)
     _, starts, lengths = extract_superkmers_ranges_njit(bases, dummy_k, dummy_m)
     packed = pack_2bit_slice_njit(bases, int(starts[0]), int(lengths[0]))
     blob = struct.pack("<I", int(lengths[0])) + packed.tobytes()

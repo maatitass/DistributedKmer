@@ -17,14 +17,12 @@ BIT2_TO_ASCII = np.array([ord("A"), ord("C"), ord("G"), ord("T")], dtype=np.uint
 
 
 def validate_k(k: int) -> int:
-    """Validate that k is an integer in [1, 31] (excluding bool)."""
     if isinstance(k, bool) or not isinstance(k, int) or not (1 <= k <= 31):
         raise ValueError(f"k must be an integer between 1 and 31, got {k!r}.")
     return k
 
 
 def resolve_m(k: int, m: int | None = None) -> int:
-    """Resolve and validate signature length m for a given k-mer length k."""
     validate_k(k)
     if m is None:
         return 7 if k >= 8 else max(1, k - 1)
@@ -34,7 +32,7 @@ def resolve_m(k: int, m: int | None = None) -> int:
 
 
 def encode_sequence_to_2bit(sequence: str) -> np.ndarray:
-    """Encode a DNA string into an int8 array (A=0, C=1, G=2, T=3, other=-1)."""
+    """Encode a DNA string as int8 (A=0, C=1, G=2, T=3, other=-1)."""
     raw = np.frombuffer(sequence.encode("ascii", errors="replace"), dtype=np.uint8)
     return BASE_TO_2BIT[raw]
 
@@ -100,26 +98,14 @@ def pack_2bit_slice_njit(bases: np.ndarray, start: int, length: int) -> np.ndarr
     return packed
 
 
-def pack_2bit_slice_py(bases: np.ndarray, start: int, length: int) -> np.ndarray:
-    """Pure-Python reference for pack_2bit_slice_njit."""
-    num_bytes = (length + 3) // 4
-    packed = np.zeros(num_bytes, dtype=np.uint8)
-    for i in range(length):
-        byte_idx = i >> 2
-        shift = 6 - 2 * (i & 3)
-        packed[byte_idx] |= (int(bases[start + i]) & 3) << shift
-    return packed
-
-
 def pack_superkmer_2bit(
     bases: np.ndarray, start: int, length: int, *, use_numba: bool = True
 ) -> bytes:
-    """Pack a valid ACGT super-k-mer slice into compact 2-bit bytes."""
     if start < 0 or length < 0 or start + length > len(bases):
         raise ValueError(
             f"Invalid slice start={start}, length={length} for array of length {len(bases)}."
         )
-    packer = pack_2bit_slice_njit if use_numba else pack_2bit_slice_py
+    packer = pack_2bit_slice_njit if use_numba else pack_2bit_slice_njit.py_func
     return packer(bases, start, length).tobytes()
 
 
@@ -128,7 +114,10 @@ def unpack_superkmer_2bit(packed: bytes | np.ndarray, length: int) -> np.ndarray
     if isinstance(length, bool) or not isinstance(length, int) or length < 0:
         raise ValueError(f"length must be a non-negative integer, got {length!r}.")
 
-    buf = np.frombuffer(packed, dtype=np.uint8) if isinstance(packed, (bytes, bytearray, memoryview)) else np.asarray(packed, dtype=np.uint8)
+    if isinstance(packed, (bytes, bytearray, memoryview)):
+        buf = np.frombuffer(packed, dtype=np.uint8)
+    else:
+        buf = np.asarray(packed, dtype=np.uint8)
     needed_bytes = (length + 3) // 4
     if buf.shape[0] < needed_bytes:
         raise ValueError(
