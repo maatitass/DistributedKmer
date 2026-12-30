@@ -8,15 +8,17 @@ Guida operativa per configurare, avviare e spegnere il cluster **Apache Spark 3.
 
 ## 1. Hardware reale verificato
 
-| VM | IP privato | CPU | RAM reale | Disco OS persistente (`/`) | NVMe locali (effimeri!) | Ruolo |
-|---|---|---:|---:|---:|---|---|
-| `my-Bonoli-vm-worker-1` | `10.0.1.7` | 16 vCPU | **31 GiB** | 30 GB (~27 GB liberi) | 2 × 440 GB (`Microsoft NVMe Direct Disk v2`) | Spark Master (`7077`, UI `8080`), Driver, History Server (`18080`), Runner, **NFS Server**, DuckDB Scale-Up |
-| `my-Bonoli-vm-VM-1` | `10.0.1.6` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 1 (+ DuckDB 4 vCPU a cluster fermo) |
-| `my-Bonoli-vm-VM-2` | `10.0.1.4` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 2 |
-| `my-Bonoli-vm-VM-3` | `10.0.1.8` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 3 |
-| `my-Bonoli-vm-VM-4` | `10.0.1.5` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 4 |
+| VM | IP pubblico | IP privato | CPU | RAM reale | Disco OS persistente (`/`) | NVMe locali (effimeri!) | Ruolo |
+|---|---|---|---:|---:|---:|---|---|
+| `my-Bonoli-vm-worker-1` | `51.124.47.111` *(verifica in Overview se cambia)* | `10.0.1.7` | 16 vCPU | **31 GiB** | 30 GB (~27 GB liberi) | 2 × 440 GB (`Microsoft NVMe Direct Disk v2`) | Spark Master (`7077`, UI `8080`), Driver, History Server (`18080`), Runner, **NFS Server**, DuckDB Scale-Up |
+| `MY-BONOLI-VM-VM-1` | Dinamico *(non necessario)* | `10.0.1.6` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 1 (+ DuckDB 4 vCPU a cluster fermo) |
+| `my-Bonoli-vm-VM-2` | Dinamico *(non necessario)* | `10.0.1.4` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 2 |
+| `my-Bonoli-vm-VM-3` | Dinamico *(non necessario)* | `10.0.1.8` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 3 |
+| `my-Bonoli-vm-VM-4` | Dinamico *(non necessario)* | `10.0.1.5` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 4 |
 
+- **Resource Group condiviso:** `MAURINOHDPLA-RG` contiene anche risorse di altri gruppi (Broglio, Sormani, PuckTrick, ecc.). Tocca **solo** le 5 VM con `Bonoli` nel nome: puoi avviarle/fermarle tutte insieme da **Macchine virtuali** filtrando per `Bonoli`.
 - **IP interni fissi:** usa sempre `10.0.1.x` tra le VM (gli IP pubblici di `VM-1..4` sono dinamici).
+- **Accesso SSH dal Mac:** ti basta collegarti solo a `worker-1` (`ssh Bonoliadmin@51.124.47.111`); da lì controlli tutte le altre 4 VM.
 - **Dischi NVMe effimeri:** vengono **azzerati ad ogni Stop (Deallocate)** dal Portale Azure. Prima di spegnere le VM esegui sempre `./infrastructure/sync_results.sh backup` (salva solo risultati e metadati leggeri in `~/kmer_persistent` su `/`, escludendo `raw/sequences`, `processed/sequences` e `results/kmer_counts`).
 - **Riutilizzo binari Spark:** gli script risolvono `SPARK_HOME` direttamente dal package `pyspark==3.5.10` dentro `.venv` (zero download tarball esterni e stessa versione tra driver, worker e History Server).
 - **Omogeneità worker:** `start_worker.sh` rifiuta di avviare un worker su `10.0.1.7` (`worker-1`) salvo override esplicito `ALLOW_MASTER_WORKER=1`.
@@ -28,7 +30,7 @@ Guida operativa per configurare, avviare e spegnere il cluster **Apache Spark 3.
 Accendi tutte e 5 le VM dal Portale Azure, poi collegati a `worker-1`:
 
 ```bash
-ssh Bonoliadmin@<WORKER1_PUBLIC_IP>
+ssh Bonoliadmin@51.124.47.111
 ```
 
 ### 2.1 Chiave SSH da `worker-1` verso `VM-1..4`
@@ -46,13 +48,13 @@ done
 
 ```bash
 # Su worker-1
-git clone <REPO_URL> ~/DistributedKmer
+git clone https://github.com/maatitass/DistributedKmer.git ~/DistributedKmer
 cd ~/DistributedKmer
 ./infrastructure/setup_vm.sh master
 
 # Sui 4 worker (VM-1..4)
 for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh Bonoliadmin@"$ip" "git clone <REPO_URL> ~/DistributedKmer && ~/DistributedKmer/infrastructure/setup_vm.sh worker"
+  ssh Bonoliadmin@"$ip" "git clone https://github.com/maatitass/DistributedKmer.git ~/DistributedKmer && ~/DistributedKmer/infrastructure/setup_vm.sh worker"
 done
 ```
 
@@ -111,7 +113,7 @@ Non esporre mai le porte Spark o Streamlit pubblicamente. Dal Mac apri un tunnel
 ssh -L 8080:127.0.0.1:8080 \
     -L 18080:127.0.0.1:18080 \
     -L 8501:127.0.0.1:8501 \
-    Bonoliadmin@<WORKER1_PUBLIC_IP>
+    Bonoliadmin@51.124.47.111
 ```
 
 Poi apri nel browser locale:
@@ -172,7 +174,7 @@ done
 *(Opzionale, dal Mac)* copia una copia di sicurezza dei risultati in locale:
 
 ```bash
-scp -r Bonoliadmin@<WORKER1_PUBLIC_IP>:~/kmer_persistent ./azure_backup/
+scp -r Bonoliadmin@51.124.47.111:~/kmer_persistent ./azure_backup/
 ```
 
 3. Vai sul **Portale Azure** → `MAURINOHDPLA-RG` → esegui **Stop** su **tutte e 5 le VM** verificando che lo stato sia **`Stopped (deallocated)`** (altrimenti continuano a consumare crediti).
