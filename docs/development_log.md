@@ -819,6 +819,56 @@ Predisporre configurazione runtime e script di provisioning/gestione per eseguir
 
 ---
 
+## Fase 6 — Genomic Analytics
+
+- **Data:** 2026-12-30
+- **Branch / Commit:** `main` (commit di chiusura fase)
+
+### 1. Obiettivo e perimetro
+
+Calcolare i conteggi k-mer **per singolo campione** (`results/sample_counts/dataset_id=<id>/k=<k>/sample_id=<sid>/`) riusando il contratto motori condiviso (`MASTER_PLAN.md` §4.3), aggregare via DuckDB `sample_summary.parquet` e `kmer_spectrum.parquet` e fornire helper descrittivi essenziali di confronto tra campioni con metadati ambientali (frequenze relative, riepilogo per oceano).
+
+- **File creati:** `analytics/__init__.py`, `analytics/genomic_statistics.py`, `analytics/sample_comparison.py`, `tests/test_analytics.py`.
+- **Contratti invariati:** nessuna modifica a `src/common/`, ai motori o a `benchmarks/`.
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Dispatch motori** | Mappa lazy `ENGINE_ENTRYPOINTS` locale ad `analytics/` + parametro `engine_fn` iniettabile | Mantiene indipendente la fase da `benchmarks/` e consente test offline veloci senza avviare Spark | Import diretto da `benchmarks.runner` o reimplementazione del conteggio k-mer |
+| **Sessione Spark** | Una sola `SparkSession` riusata su tutti i campioni del dataset (`warmup_jit=True` solo sul primo campione per `fastkmer`) | Riduce overhead JVM e compilazione Numba ripetuta | Avvio/arresto di Spark e warmup JIT per ogni campione |
+| **Aggregazioni** | Query SQL native DuckDB sopra `sample_counts` + upsert atomico (`.tmp` + `os.replace`) per `(dataset_id, k)` | Veloce, zero duplicazione di logica, sicuro su più dataset e valori di `k` | Scrittura distruttiva dell'intera tabella o job Spark aggiuntivi per poche righe |
+| **Retention `sample_counts/`** | Mantenuta di default con flag opzionale `--cleanup-sample-counts` | Rispetta `MASTER_PLAN.md` §4.1 e abilita la ricerca completa di k-mer in Fase 7, pur permettendo risparmio disco su Azure | Cancellazione automatica sempre attiva |
+| **Semplicità analitica** | Solo KPI descrittivi, frequenze relative top-k e aggregazioni per oceano | Allineato a `SPEC.md` §19.2 e §25 (nessuna tassonomia, PCA o ML) | Indici ecologici/biologici avanzati o pipeline di classificazione |
+
+### 3. Dettaglio dei file creati
+
+- `analytics/__init__.py`: export minimali delle funzioni pubbliche principali.
+- `analytics/genomic_statistics.py`: `load_engine_fn`, `group_sequence_paths_by_sample`, `_compute_sample_stats_duckdb` (gestione esplicita di campioni a `0` k-mer validi), `_upsert_genomic_table`, `run_genomic_analytics` e CLI `python -m analytics.genomic_statistics`.
+- `analytics/sample_comparison.py`: `load_sample_comparison` (`LEFT JOIN` DuckDB su `processed/samples/` + `distinct_ratio`), `build_top_kmers_table` (frequenze relative), `compare_top_kmers_matrix` (griglia completa per grafici multi-campione) e `summarize_by_ocean` (`null` → `"Unknown"`).
+- `tests/test_analytics.py`: 7 test su fixture sintetiche di Fase 0 (schemi Parquet, conservazione `sum(freq * num_distinct) == total_kmers` e somma per-sample == globale, campione a `0` k-mer, `run_id` mancante, upsert multi-`k`, dispatch e warmup singolo `fastkmer`, `--cleanup-sample-counts`, helper `sample_comparison`).
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Test unitari Fase 6 | `uv run pytest -v tests/test_analytics.py` | **PASS** | `7 passed in 1.64s` (incluso motore reale `duckdb` su fixture `k=5`). |
+| Run locale reale `dev` (`k=21`, `fastkmer`) | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 uv run python -m analytics.genomic_statistics --dataset dev --k 21 --engine fastkmer` | **NOT RUN** | Eseguito al termine di Fase 7 insieme alla regressione completa. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- `--cleanup-sample-counts` rimuove solo directory POSIX locali (`shortcut:` documentato nel codice per eventuale supporto `abfss://` diretto senza `blobfuse2`).
+- `compare_top_kmers_matrix` considera i top k-mer salvati in `sample_summary.parquet` (default `top_n=100` per campione): sufficiente per analisi esplorative leggere senza riscansionare `sample_counts/`.
+
+### 6. Domande tipiche per l'orale
+
+1. **Perché i conteggi per-sample riusano `run_kmer_count` invece di aggiungere un parametro ai motori?**
+   Evita di duplicare l'estrazione/canonicalizzazione dei k-mer e lascia invariati i kernel 2-bit/Numba di FastKmer: basta raggruppare i `sequence_paths` per `sample_id` tramite `processed/runs/`.
+2. **Perché usate frequenze relative nel confronto tra campioni?**
+   Campioni diversi hanno profondità di sequenziamento molto diverse (es. `ERR599063` con 40 read vs `ERR164409` con 2.000 read in `dev`); confrontare conteggi assoluti falserebbe la lettura.
+
+---
+
 ## Template per le fasi successive
 
 Copia e compila questa sezione al termine di ogni nuova fase:
