@@ -20,7 +20,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
 | **Fase 3** — Baseline Engines (DuckDB, Spark SQL, RDD) | Completato | `feat/phase-3-baselines` (`b5363e1`, fix `83bec82`) | 6 file motori (`duckdb_engine`, `spark_sql`, `spark_rdd`) + `tests/test_baselines.py` + fix Windows `java.exe` in `spark.py`, 44/44 test verdi (`test_baselines` + `test_common`) |
 | **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
-| Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
+| **Fase 5** — Benchmark Framework & Metriche | Completato | `feat/phase-5-benchmarks` (`0e717df`, `4a10888`, `6df79d6`, fix `576a369`) | `benchmarks/*`, `configs/experiments.yaml`, `tests/test_benchmarks.py`; 7/7 test verdi + 87/87 regressione + E2E reale `dev` (`fastkmer` `lpt`/`hash`, `5915`/`5644`) |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
 | Fase 7 — Dashboard (Streamlit + Plotly) | Da fare | — | `dashboard/*` |
 | Stage Cloud — Azure VM, Spark & Storage | Da fare | — | `infrastructure/*`, `configs/azure.yaml` |
@@ -686,6 +686,84 @@ Suite `pytest` da **26 test** sui 3 motori con fixture `spark_session` di modulo
    In Spark RDD si passa uno `StructType` esplicito a `createDataFrame` (l'inferenza fallisce su RDD vuoto); in Spark SQL e DuckDB i tipi provengono dalle espressioni SQL esplicite (`CAST(COUNT(*) AS BIGINT)` / `.cast("bigint")`), verificati dai test `test_baselines_zero_valid_kmers_and_empty_dataset`.
 5. **Perché `total_kmers` e `distinct_kmers` vengono ricalcolati dopo la scrittura Parquet?**
    Evita di raccogliere l'output sul driver (`collect()`) e resta esatto anche in presenza di task retry o esecuzione speculativa di Spark, mantenendo lo stesso comportamento di `src/fastkmer/pipeline.py`.
+
+---
+
+## Fase 5 — Benchmark Framework & Metriche Spark
+
+- **Data:** 2026-12-29
+- **Branch / Commit:** `feat/phase-5-benchmarks` (`0e717df`, `4a10888`, `6df79d6`, fix `576a369`, basato su `main` `feb5874`)
+
+### 1. Obiettivo e perimetro
+
+La Fase 5 implementa il framework automatizzato di benchmarking e raccolta metriche Spark conforme ai contratti di `MASTER_PLAN.md` §4.2–4.3 e `SPEC.md` §14–18.
+
+- **File di proprietà creati:** `benchmarks/__init__.py`, `benchmarks/metrics.py`, `benchmarks/runner.py`, `configs/experiments.yaml`, `tests/test_benchmarks.py`. Nessuna modifica a `src/common/`, `configs/local.yaml` o ad altre fasi (`git diff --name-only feb5874`).
+- **Contratti consumati / prodotti:**
+  - *Consuma:* `processed/datasets/<dataset_id>.json`, `configs/experiments.yaml`, `configs/local.yaml` (o `azure.yaml`), `src/common/{config, datasets, paths, schemas, spark}`, motori tramite lazy import `run_kmer_count(...)` (§4.3) ed Event Log Spark JSONL in `results/spark_event_logs/`.
+  - *Produce:* `results/benchmarks/experiments.parquet` (41 colonne) e `results/benchmarks/stages.parquet` (11 colonne), validati con `validate_parquet_schema`.
+- **Fuori scope:** implementazione dei motori di conteggio (Fasi 3–4), controllo di equivalenza k-mer dentro il runner (coperto dai test delle Fasi 3, 4 e 8), UI Streamlit (Fase 7) e cleanup remoto diretto su URI `abfss://` (solo POSIX locale).
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Isolamento dei run** | Subprocess isolato (`subprocess.Popen` + `--_worker-spec` + IPC JSON temporaneo) con polling `psutil` sul process tree ogni `0.1s` e hard timeout (`SIGTERM` → grace → `SIGKILL`) | Cattura `OOM`/`SIGKILL` e timeout senza abbattere la suite; misura `peak_driver_rss_mb` per singolo run (Python + JVM in client/local mode); percorso in-process usato solo per callable iniettati nei test | Esecuzione in-process con watchdog thread (timeout non garantito su JVM/DuckDB e RSS cumulativo) |
+| **Semantica tempi** | `execution_time_sec = max(0.0, wall_sec - jit_warmup_sec)` per `status="OK"` (`None` su fallimenti); `sampling_time_sec` incluso in `execution_time_sec` e salvato nella sua colonna; throughput calcolati su `execution_time_sec` | Allineato a `SPEC.md` §18: separa il costo JIT una-tantum dal tempo di elaborazione mantenendo il sampling dentro il tempo di FastKmer | Salvare il solo wall-clock grezzo lasciando la sottrazione alla dashboard |
+| **Idempotenza e upsert** | `experiment_id` deterministico (`<suite>_<engine>_<dataset>_k<k>_w<w>_p<p>_r<rep>_<sha1[:8]>`); skip automatico dei run già `OK`; `--overwrite` sostituisce atomicamente (`.tmp` + `os.replace`) le righe in `experiments.parquet` e `stages.parquet` | Riprendibile dopo interruzioni (salvataggio dopo ogni esperimento) ed evita stage orfani quando un re-run fallisce | Append puro con UUID/timestamp senza deduplicazione né pulizia stage stantii |
+| **Pulizia output temporanei** | `cleanup_output: true` di default nel `finally` (solo path locali POSIX, marcato `# shortcut:`), disattivabile con `--keep-outputs` o YAML | Rispetta `SPEC.md` §22 evitando saturazione disco durante suite ripetute | Conservare sempre tutti i `results/kmer_counts/` |
+| **Struttura YAML** | `defaults` globali (`m: null`) + 7 suite nominate con espansione a griglia semplice (`itertools.product`) e deduplicazione per `experiment_id` | Leggibile, filtrabile via `--suite`/`--engine`/`--dataset`/`--dry-run` e pronto sia per locale sia per Azure | Lista piatta verbosa di esperimenti espliciti |
+| **Event Log Spark 3.5** | Parser JSONL streaming sui campi verificati da `spark-core_2.12-3.5.10.jar` (`JsonProtocol$`), con recupero file nuovi (`discover_new_event_log`) e tolleranza a righe JSON troncate su `.inprogress` | Funziona identico in locale e su Azure senza demone History Server acceso e preserva metriche parziali anche dopo crash/OOM | Interrogazione REST History Server (richiede servizio attivo e fallisce su processi terminati male) |
+
+### 3. Dettaglio dei file creati / modificati
+
+- `benchmarks/__init__.py`: sola docstring di package (nessun import eager).
+- `benchmarks/metrics.py`: `EMPTY_SPARK_METRICS`, `find_event_log_path`, `discover_new_event_log`, `parse_spark_event_log` (shuffle read `Remote + Local`, `shuffle_remote_read_bytes`, `shuffle_write_bytes`, disk/memory spill, stage/task count, task falliti, percentili `min`/`median`/`p95`/`max` con `numpy.percentile`, stage rows con fallback `max(finish) - min(launch)` se manca `Completion Time`), `sample_process_tree_rss_mb` (`psutil`) e `compute_throughputs`.
+- `benchmarks/runner.py`: lazy dispatch motori (`ENGINE_ENTRYPOINTS`, `load_engine_fn`), caricamento ed espansione YAML (`load_experiments_config`, `expand_experiments`, `make_experiment_id`), classificazione errori (`classify_failure` → `OOM`/`ERROR`), worker interno `--_worker-spec`, isolamento subprocess con timeout (`_execute_in_subprocess`, `_terminate_process_tree`), percorso test in-process (`_execute_in_process`), upsert atomico (`upsert_parquet_rows`), orchestrazione (`run_single_experiment`, `run_benchmark_suite`) e CLI (`python -m benchmarks.runner`).
+- `configs/experiments.yaml`: `defaults` + 7 suite (`dev_smoke`, `engine_comparison`, `dataset_scaling`, `strong_scaling`, `weak_scaling`, `partitioning`, `stress_test`; 222 esperimenti espansi totali, 5 in `dev_smoke` con `duckdb` a `partitions: 1`).
+- `tests/test_benchmarks.py`: 7 test (5 offline: parser completo + `.inprogress` troncato, helper/error classification, espansione YAML + `--dry-run`, runner su fixture `synthetic_dev` con `OK`/`OOM`/`ERROR`/skip/`--overwrite`/cleanup, timeout & OOM reali in subprocess; 2 Spark `local[*]`: parsing vero event log con shuffle, E2E subprocess reale con `fastkmer` `lpt`/`hash`).
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Dry-run CLI `experiments.yaml` | `.venv/bin/python -m benchmarks.runner --dry-run` / `--suite dev_smoke --dry-run` | **PASS** | 222 esperimenti totali; 5 in `dev_smoke` (`duckdb` `p=1`, `spark_sql`/`spark_rdd`/`fastkmer` `p=4`). |
+| Test offline Fase 5 (sandbox) | `.venv/bin/pytest -v tests/test_benchmarks.py -k "not spark"` | **PASS (4/4)** | 2.06s (eseguito anche 5/7 in sandbox; i 2 test Spark falliscono per blocco loopback Py4J). |
+| Suite completa Fase 5 (Spark `local[*]`) | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 .venv/bin/pytest -v tests/test_benchmarks.py` | **PASS (7/7)** | 23.66s fuori sandbox; inclusi vero event log Spark con shuffle ed E2E subprocess `fastkmer` `lpt`/`hash` su `synthetic_dev` (`50/14`). |
+| E2E reale dataset `dev` (`ERR599063`/`ERR599067`, `k=21`) | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 .venv/bin/python -m benchmarks.runner --experiments configs/experiments.yaml --storage-root /tmp/kmer_p5_dev_e2e --suite dev_smoke --engine fastkmer` | **PASS (2/2)** | Entrambi `OK` con `5915` totali / `5644` distinti, schemi `experiments` e `stages` validi, 15 righe stage totali, `kmer_counts/` rimosso, 2 event log completi (`local-1798552932496`, `local-1798552940441`). Cartella `/tmp` rimossa. |
+| Regressione Fasi 0, 1, 2, 4 e 5 | `JAVA_HOME=/opt/homebrew/opt/openjdk@17 .venv/bin/pytest -v -m "not network" tests/test_common.py tests/test_ingestion.py tests/test_preprocessing.py tests/test_fastkmer.py tests/test_benchmarks.py` | **PASS (87/87)** | 35.27s fuori sandbox (`1 deselected`: test live `network`). |
+| Ownership esclusiva | `git diff --name-only feb5874` | **PASS** | Solo `benchmarks/{__init__,metrics,runner}.py`, `configs/experiments.yaml`, `tests/test_benchmarks.py` (+ `docs/development_log.md`). |
+| Motori baseline Fase 3 (`duckdb`, `spark_sql`, `spark_rdd`) | — | **NOT RUN** | Non ancora integrati in `main`; verificati via lazy import/stub. |
+| Cluster Azure / dataset multi-GB | — | **NOT RUN** | Di competenza di Stage Cloud e Fase 8. |
+
+#### Risultati E2E reali `dev_smoke` su `fastkmer` (`k=21`, `m=7`, `p=4`, `local[*]`)
+
+| `experiment_id` | Modalità | Stato | K-mer (tot/dist) | `exec_s` | `jit_s` | `sample_s` | Shuffle R/W (B) | Stage / Task | Peak RSS (MB) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `dev_smoke_fastkmer_dev_k21_w1_p4_r1_f8dbec1c` | `lpt` | `OK` | `5915 / 5644` | `2.963` | `1.290` | `0.299` | `12295 / 12295` | `8 / 19` | `1122.6` |
+| `dev_smoke_fastkmer_dev_k21_w1_p4_r1_de346630` | `hash` | `OK` | `5915 / 5644` | `2.888` | `1.278` | `0.000` | `12297 / 12297` | `7 / 17` | `1154.8` |
+
+Throughput misurati: `lpt` `6548.7 B/s`, `2571.6 bases/s`, `1996.5 kmers/s`; `hash` `6719.0 B/s`, `2638.5 bases/s`, `2048.4 kmers/s`. Task falliti: `0`; spill memoria/disco: `0 B`; `shuffle_remote_read_bytes`: `0 B` (esecuzione locale).
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Pulizia `results/kmer_counts/` solo POSIX locale:** `# shortcut:` in `_cleanup_output_dir`; se sullo Stage Cloud si usano URI `abfss://` dirette senza `blobfuse2`/NFS andrà estesa.
+- **Motore non eseguito in sandbox macOS:** un primo lancio sandboxato di `dev_smoke` su `fastkmer` ha confermato in modo utile che il runner cattura il blocco loopback di Py4J salvando righe `[ERROR]` e RSS (`~242 MB`) senza interrompersi; rilanciando fuori sandbox entrambi i run sono terminati `[OK]`.
+- **Stage di sampling su micro-dataset:** in `lpt` si osserva 1 stage extra (`sampling.py:64`, `257 ms`) e 2 task extra rispetto ad `hash`; su un dataset da 80 read l'overhead Spark domina, rendendo `lpt` e `hash` quasi identici.
+- **Nessuna modifica a `src/common/`:** il runner riutilizza integralmente `config.py`, `datasets.py`, `paths.py`, `schemas.py` e `spark.py`.
+- **`defaults.m: null` in `configs/experiments.yaml`:** delega al default del motore (`7` per `k >= 8`, altrimenti `max(1, k - 1)`), evitando errori quando si eseguono esperimenti con `k` piccoli.
+- **Fix post-audit (`576a369`):** (1) `_execute_in_subprocess` ora reindirizza `stdout=DEVNULL` e `stderr` su file temporaneo (`stderr.log`) eliminando il rischio di deadlock sui buffer pipe OS da 64 KB (verificato con test stderr da `200 KB`); (2) in `configs/experiments.yaml` (`engine_comparison` e `dataset_scaling`) `duckdb` è separato con `workers: 1, partitions: 1, cluster_config: "duckdb-scaleup"`; (3) `parse_spark_event_log` è stato scomposto in `_handle_stage_event` e `_handle_task_end` per ridurre annidamento e lunghezza. Regressione rieseguita: `4/4` offline (`2.13s`) e `87/87` Fasi 0–5 (`37.96s`).
+
+### 6. Domande tipiche per l'orale
+
+1. **Perché ogni esperimento gira in un subprocess separato invece che in un loop Python?**
+   Un subprocess garantisce isolamento di memoria (evita che cache/JVM di un run influenzino il successivo), consente un hard timeout affidabile con terminazione del process tree (`SIGTERM`/`SIGKILL`), cattura eventuali `OOM`/`SIGKILL` come righe sperimentali valide e misura la RAM reale di picco (`Python + JVM`) con `psutil`.
+2. **Come vengono raccolte le metriche Spark anche se un job va in crash o timeout?**
+   Il runner attiva `spark.eventLog.enabled=true` e legge direttamente i file JSONL generati da Spark 3.5; se il subprocess muore prima di restituire `spark_app_id`, `discover_new_event_log` individua il nuovo file `.inprogress` e il parser ignora l'eventuale ultima riga JSON troncata, recuperando comunque stage/task/shuffle/spill parziali.
+3. **Perché `jit_warmup_sec` è escluso da `execution_time_sec` mentre `sampling_time_sec` resta incluso?**
+   La compilazione JIT di Numba è un costo implementativo una-tantum (`SPEC.md` §18) e va isolata per non penalizzare artificialmente FastKmer sui benchmark brevi; il sampling invece fa parte integrante dell'algoritmo FastKmer e deve contribuire sia al tempo totale sia ai throughput.
+4. **Come garantite idempotenza e assenza di stage orfani in `stages.parquet`?**
+   Ogni combinazione parametrica + `repetition` produce un `experiment_id` deterministico con hash SHA1; i run già `OK` vengono saltati e `--overwrite` riscrive atomicamente (`.tmp` + `os.replace`) sia `experiments.parquet` sia `stages.parquet` filtrando via il vecchio `experiment_id` prima di inserire le nuove righe (anche se il nuovo run fallisce con 0 stage).
 
 ---
 
