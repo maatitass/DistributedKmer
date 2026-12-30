@@ -18,7 +18,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 0** — Foundation, contratti e fixture | Completato | `main` (`4033136`) | 10 file creati, 18/18 test verdi (17 in sandbox + 1 Spark locale) |
 | **Fase 1** — Data Ingestion (ENA) | Completato | `main` (`dc4586a`, fix `c81cd1d`, `8ad053c`) | 5 file creati (`ingestion/*`, `tests/test_ingestion.py`), integrata e verificata live con Fase 2 (fallback HTTP incluso) |
 | **Fase 2** — Quality & Preprocessing | Completato | `main` (`4f6cf12`, fix `c81cd1d`) | 6 file creati (`preprocessing/*`, `tests/test_preprocessing.py`), verificata E2E su dati reali ENA |
-| Fase 3 — Baseline Engines (DuckDB, Spark SQL, RDD) | Da fare | — | `src/duckdb_engine/*`, `src/spark_sql/*`, `src/spark_rdd/*` |
+| **Fase 3** — Baseline Engines (DuckDB, Spark SQL, RDD) | Completato | `feat/phase-3-baselines` (`b5363e1`, fix `83bec82`) | 6 file motori (`duckdb_engine`, `spark_sql`, `spark_rdd`) + `tests/test_baselines.py` + fix Windows `java.exe` in `spark.py`, 44/44 test verdi (`test_baselines` + `test_common`) |
 | **Fase 4** — FastKmer-Py (+ Numba) | Completato | `feat/phase-4-fastkmer` (`ff1f76a`, `89096fb`, `cbad51d`, refactor `1dba76e`) | 9 file in `src/fastkmer/*` + `tests/test_fastkmer.py`, 49/49 test verdi + 31/31 regressione + E2E reale su `dev` (5915/5644) |
 | Fase 5 — Benchmark Framework & Metriche | Da fare | — | `benchmarks/*`, `configs/experiments.yaml` |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
@@ -597,6 +597,95 @@ La Fase 4 implementa il motore distribuito **FastKmer-Py** in PySpark, riproduzi
    Il sampling campiona una piccola frazione delle sequenze (default 1%), calcola localmente i pesi `(sig_id -> numero k-mer)` per partizione senza impacchettare bit e li somma sul driver. Lo scheduler LPT (`heapq` min-load) assegna le signature più pesanti alle partizioni meno cariche e distribuisce la mappa via `Broadcast`; le signature mai viste usano un fallback deterministico SplitMix64.
 5. **Perché separare `jit_warmup_sec` e `sampling_time_sec` in `extra_timings`?**
    Per rispettare `SPEC.md` §18: nei benchmark di Fase 5 il costo una-tantum della compilazione JIT Numba va analizzato separatamente dal tempo di calcolo, mentre il costo del sampling fa parte integrante del tempo totale di FastKmer.
+
+---
+
+## Fase 3 — Baseline Engines (DuckDB, Spark SQL, Spark RDD)
+
+- **Data:** 2026-12-30
+- **Branch / Commit:** `feat/phase-3-baselines` (`83bec82` fix Windows `spark.py`, `b5363e1` implementazione Fase 3)
+
+### 1. Obiettivo e perimetro
+
+La Fase 3 implementa i **tre motori baseline** di conteggio globale dei k-mer canonici (`1 <= k <= 31`, split su basi non-`ACGT`, preservazione delle read duplicate), tutti esposti tramite il contratto comune `run_kmer_count(...)` (`MASTER_PLAN.md` §4.3), così da poter essere confrontati equamente con FastKmer-Py (Fase 4) nel framework di benchmarking (Fase 5).
+
+- **File di proprietà creati:** `src/duckdb_engine/{__init__.py, engine.py}`, `src/spark_sql/{__init__.py, engine.py}`, `src/spark_rdd/{__init__.py, engine.py}`, `tests/test_baselines.py`.
+- **Fix trasversale (1 riga):** `src/common/spark.py` (`83bec82`) controlla `bin/java.exe` su Windows (`os.name == "nt"`) invece di `bin/java`, mantenendo invariato il messaggio d'errore atteso da `test_common.py`.
+- **Contratti consumati (sola lettura):** `src/common/config.py` (`load_config`), `src/common/paths.py` (`is_remote_uri`), `src/common/kmer_utils.py` (`_validate_k`, `extract_canonical_kmers`), `src/common/spark.py` (`build_spark_session`).
+- **Artefatto prodotto:** directory Parquet con schema `(kmer: string, count: int64)` + dizionario riepilogativo (`total_kmers`, `distinct_kmers`, `output_path`, `spark_app_id`, `extra_timings: {}`).
+- **Fuori scope:** FastKmer-Py (Fase 4), benchmark runner (Fase 5), conteggi per-sample (Fase 6) e dashboard (Fase 7).
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Motore DuckDB** | SQL nativo puro (`regexp_split_to_array` + `generate_series` + `substring` + `least`/`reverse`/`translate` + `GROUP BY` + `COPY ... TO PARQUET`) e `con.execute(...).fetchone()` | Zero UDF Python, esecuzione vettorizzata in-process e compatibilità con DuckDB 2.0.1 (dove `duckdb.sql(...).fetchone()` è stato rimosso) | UDF Python oppure `duckdb.sql(...).fetchone()` |
+| **Overwrite DuckDB** | Rimozione della directory esistente (o file `.parquet` singolo) e scrittura di `part-0.parquet` | Semantica di overwrite pulita ed equivalente a Spark `mode("overwrite")`, senza lasciare file Parquet stantii | Scrittura nella stessa directory senza pulizia preliminare |
+| **Motore Spark SQL** | Operazioni DataFrame/SQL native zero UDF con `F.expr(f"substring(seg, pos, {k})")` | Sfrutta Catalyst e Tungsten senza serializzazione Python; evita l'errore di PySpark 3.5 in cui `F.substring` rifiuta una `Column` come `pos` | UDF Python oppure `.repartition(...)` extra prima di `groupBy` |
+| **Partizioni su sessione Spark condivisa** | Salvataggio e ripristino in `finally` di `spark.sql.shuffle.partitions` in `spark_sql` quando `partitions` è esplicito | Permette di variare `partitions` per esperimento senza contaminare la configurazione di chiamate successive sulla stessa sessione | Lasciare modificato lo stato globale della `SparkSession` |
+| **Motore Spark RDD** | MapReduce classico (`flatMap(extract_canonical_kmers)` -> `map((kmer, 1))` -> `reduceByKey(add, numPartitions=...)`) con `StructType` esplicito | Riusa direttamente il reference `extract_canonical_kmers`, combina localmente prima dello shuffle (`reduceByKey`) e produce schema `(kmer, count)` valido anche su dataset vuoti | Duplicare l'estrazione k-mer, usare `groupByKey` o inferire lo schema da un RDD vuoto |
+| **Validazione e totali post-scrittura** | Helper `_validate_inputs` locale per motore e aggregazione `SUM(count)`/`COUNT(*)` letta dal Parquet scritto | Mantiene ogni modulo autonomo, allineato a `src/fastkmer/pipeline.py`, evitando modifiche non necessarie a `src/common/` e conteggi doppi in caso di retry | Nuovi helper in `src/common/` o accumulatori Spark / `collect()` |
+
+### 3. Dettaglio dei file creati / modificati
+
+#### `src/common/spark.py` (`83bec82`)
+Aggiornata la riga `java_bin = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")` per consentire l'avvio di Spark su Windows con OpenJDK 17 mantenendo intatto il controllo e il messaggio di errore su macOS/Linux.
+
+#### `src/duckdb_engine/__init__.py` e `src/duckdb_engine/engine.py`
+Docstring minimale in `__init__.py`. `engine.py` implementa:
+- `_validate_inputs`: valida `sequence_paths`, `k` (`1 <= k <= 31`, no `bool`), `output_path`, `partitions`, `threads` e `memory_limit`.
+- `_expand_parquet_inputs`: converte directory locali in glob POSIX `*.parquet` e preserva glob o URI remoti (sollevando `FileNotFoundError` su path locali mancanti).
+- `_prepare_output_file`: gestisce overwrite pulito sia per path `.parquet` singoli sia per directory standard (`part-0.parquet`).
+- `run_kmer_count`: apre `duckdb.connect()`, applica `threads`/`memory_limit`, esegue `COPY (...) TO ... (FORMAT PARQUET)`, calcola `total_kmers`/`distinct_kmers` con `con.execute(...).fetchone()` e restituisce `spark_app_id=None`, `extra_timings={}`.
+
+#### `src/spark_sql/__init__.py` e `src/spark_sql/engine.py`
+Docstring minimale in `__init__.py`. `engine.py` implementa `run_kmer_count`:
+- Gestisce il ciclo di vita della `SparkSession` (`owns_spark`), applica e ripristina `spark.sql.shuffle.partitions` se passato su sessione condivisa.
+- Pipeline nativa: `F.upper(F.coalesce(F.col("sequence"), F.lit("")))` -> `F.split("[^ACGT]+")` -> `F.explode` -> filtro `length >= k` -> `F.sequence(1, length - (k - 1))` -> `F.expr(f"substring(seg, pos, {k})")` -> canonicalizzazione `F.least(raw, F.reverse(F.translate(raw, "ACGT", "TGCA")))` -> `groupBy("kmer").agg(F.count(F.lit(1)).cast("bigint").alias("count"))`.
+- Scrittura Parquet overwrite e aggregazione post-scrittura per `total_kmers` e `distinct_kmers`.
+
+#### `src/spark_rdd/__init__.py` e `src/spark_rdd/engine.py`
+Docstring minimale in `__init__.py`. `engine.py` implementa `run_kmer_count`:
+- Estrae la colonna `sequence` come RDD di stringhe (`row[0] or ""`).
+- Applica `flatMap(lambda seq: extract_canonical_kmers(seq, k))`, `map(lambda kmer: (kmer, 1))`, `reduceByKey(add, numPartitions=effective_partitions)`.
+- Materializza il DataFrame con `StructType` esplicito `(kmer: string, count: int64)`, scrive in Parquet overwrite e legge i totali post-scrittura.
+
+#### `tests/test_baselines.py`
+Suite `pytest` da **26 test** sui 3 motori con fixture `spark_session` di modulo:
+- `test_baselines_equivalence_on_phase0_fixtures` (3 motori): schema `kmer_counts`, equivalenza 1:1 contro `reference`, campi di ritorno §4.3.
+- `test_baselines_edge_k_and_pathological_sequences` (3 motori x `k in [1, 3, 15, 21, 31]` = 15 casi): basi `N` multiple (inizio/mezzo/fine), IUPAC (`RYSW`), read corte, lowercase, palindromi, reverse complement, read duplicate, `""`, `None` e read `>= 31 bp`.
+- `test_baselines_zero_valid_kmers_and_empty_dataset` (3 motori): `SYN_RUN_3` (0 k-mer validi) e tabella Parquet da 0 righe -> schema valido e conteggi vuoti.
+- `test_baselines_explicit_partitions_and_duckdb_options`: partizioni esplicite `2` e `6` per Spark SQL/RDD (incluso ripristino `spark.sql.shuffle.partitions`), opzioni `threads`/`memory_limit` e doppio run overwrite per DuckDB.
+- `test_baselines_input_validation_errors` (3 motori): errori `ValueError` su input non validi e `FileNotFoundError` per path locale mancante in DuckDB.
+- `test_baselines_phase2_integration`: pipeline `preprocessing` su fixture `raw/` di Fase 0 e verifica 1:1 di tutti e 3 i motori contro `count_kmers_reference`.
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Suite Fase 3 + Fase 0 (Windows, OpenJDK 17 + `HADOOP_HOME`) | `.venv\Scripts\pytest.exe -v tests/test_baselines.py tests/test_common.py` | **PASS (44/44)** | 105.68s: 26 test `test_baselines.py` + 18 test `test_common.py` (incluso Spark locale con Event Log), 0 failed, 0 skipped. |
+| Regressione Fasi 1, 2 e 4 | `tests/test_ingestion.py`, `tests/test_preprocessing.py`, `tests/test_fastkmer.py` | **NOT RUN** | Moduli non toccati da questo branch. |
+| Diff e pulizia repository | `git diff src/common/spark.py` e `git status -u` | **PASS** | Solo i 7 file di Fase 3 + fix da 1 riga in `src/common/spark.py`. |
+| Benchmark comparativi e cluster Azure | — | **NOT RUN** | Competenza di Fase 5, Fase 8 e Stage Cloud. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Bug Windows in `src/common/spark.py` (`83bec82`):** `_require_java_home` cercava solo `bin/java`, assente su Windows dove OpenJDK 17 installa `bin/java.exe`. Risolto scegliendo `"java.exe" if os.name == "nt" else "java"` e mantenendo inalterato il messaggio d'errore per i test.
+- **Portabilità path DuckDB:** `COPY ... TO` espande directory locali e prefissi URI in glob `*.parquet` con separatori POSIX; in modalità overwrite directory rimuove la cartella esistente prima di riscrivere `part-0.parquet`.
+- **Prestazioni attese di `spark_rdd`:** la baseline RDD esegue Python puro per riga nei worker (più costosa di Catalyst/Tungsten in Spark SQL e dei kernel Numba/2-bit in FastKmer-Py). È intenzionale perché rappresenta il riferimento MapReduce classico per il confronto sperimentale.
+
+### 6. Domande tipiche per l'orale
+
+1. **Qual è la differenza architetturale tra DuckDB, Spark SQL e Spark RDD nel vostro progetto?**
+   DuckDB è un motore analitico centralizzato vettorizzato su singola macchina (`COPY ... TO PARQUET`). Spark SQL distribuisce il piano dichiarativo ottimizzato da Catalyst/Tungsten senza UDF Python. Spark RDD usa il modello MapReduce imperativo in Python (`flatMap` + `reduceByKey`), utile per misurare il costo di serializzazione Python e il controllo manuale sulle partizioni.
+2. **Perché in Spark SQL usate `F.expr("substring(seg, pos, k)")` al posto di `F.substring`?**
+   In PySpark 3.5 `F.substring(col, pos, len)` accetta solo interi Python per `pos`, mentre ogni k-mer richiede un indice dinamico generato da `F.explode(F.sequence(...))`. Usare `F.expr` mantiene l'intera operazione dentro la JVM/Catalyst senza introdurre UDF Python.
+3. **Perché `spark_rdd` usa `reduceByKey` invece di `groupByKey`?**
+   `reduceByKey` esegue una pre-aggregazione locale (map-side combine) su ogni partizione prima dello shuffle, riducendo drasticamente i byte trasferiti in rete rispetto a `groupByKey` che spedisce tutte le occorrenze `(kmer, 1)` grezze.
+4. **Come garantite che lo schema Parquet `(kmer: string, count: int64)` resti valido anche su dataset con 0 k-mer?**
+   In Spark RDD si passa uno `StructType` esplicito a `createDataFrame` (l'inferenza fallisce su RDD vuoto); in Spark SQL e DuckDB i tipi provengono dalle espressioni SQL esplicite (`CAST(COUNT(*) AS BIGINT)` / `.cast("bigint")`), verificati dai test `test_baselines_zero_valid_kmers_and_empty_dataset`.
+5. **Perché `total_kmers` e `distinct_kmers` vengono ricalcolati dopo la scrittura Parquet?**
+   Evita di raccogliere l'output sul driver (`collect()`) e resta esatto anche in presenza di task retry o esecuzione speculativa di Spark, mantenendo lo stesso comportamento di `src/fastkmer/pipeline.py`.
 
 ---
 

@@ -17,7 +17,7 @@ def _require_java_home() -> str:
             "  Linux: export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64"
         )
 
-    java_bin = Path(java_home) / "bin" / "java"
+    java_bin = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
     if not java_bin.is_file():
         raise RuntimeError(
             f"JAVA_HOME='{java_home}' does not contain bin/java. "
