@@ -23,7 +23,7 @@ Dopo ogni fase completata, aggiungi una nuova sezione `## Fase X — ...` usando
 | **Fase 5** — Benchmark Framework & Metriche | Completato | `feat/phase-5-benchmarks` (`0e717df`, `4a10888`, `6df79d6`, fix `576a369`) | `benchmarks/*`, `configs/experiments.yaml`, `tests/test_benchmarks.py`; 7/7 test verdi + 87/87 regressione + E2E reale `dev` (`fastkmer` `lpt`/`hash`, `5915`/`5644`) |
 | Fase 6 — Genomic Analytics | Da fare | — | `analytics/*` |
 | Fase 7 — Dashboard (Streamlit + Plotly) | Da fare | — | `dashboard/*` |
-| Stage Cloud — Azure VM, Spark & Storage | Da fare | — | `infrastructure/*`, `configs/azure.yaml` |
+| Stage Cloud — Azure VM, Spark & Storage | Implementato (da verificare su Azure) | `main` | `infrastructure/*`, `configs/azure.yaml` (NFS + NVMe effimeri su `MAURINOHDPLA-RG`) |
 | Fase 8 — Integrazione E2E, Esperimenti & Docs | Da fare | — | `main.py`, `tests/test_integration_e2e.py`, `README.md` |
 
 ---
@@ -764,6 +764,57 @@ Throughput misurati: `lpt` `6548.7 B/s`, `2571.6 bases/s`, `1996.5 kmers/s`; `ha
    La compilazione JIT di Numba è un costo implementativo una-tantum (`SPEC.md` §18) e va isolata per non penalizzare artificialmente FastKmer sui benchmark brevi; il sampling invece fa parte integrante dell'algoritmo FastKmer e deve contribuire sia al tempo totale sia ai throughput.
 4. **Come garantite idempotenza e assenza di stage orfani in `stages.parquet`?**
    Ogni combinazione parametrica + `repetition` produce un `experiment_id` deterministico con hash SHA1; i run già `OK` vengono saltati e `--overwrite` riscrive atomicamente (`.tmp` + `os.replace`) sia `experiments.parquet` sia `stages.parquet` filtrando via il vecchio `experiment_id` prima di inserire le nuove righe (anche se il nuovo run fallisce con 0 stage).
+
+---
+
+## Stage Cloud — Infrastruttura Azure, Spark Cluster e Storage
+
+- **Data:** 2026-12-30
+- **Branch / Commit:** `main` (in attesa di commit/push verso Azure)
+
+### 1. Obiettivo e perimetro
+
+Predisporre configurazione runtime e script di provisioning/gestione per eseguire il cluster **Apache Spark 3.5.10 Standalone** sulle **5 VM Ubuntu 22.04.5 LTS** assegnate nel Resource Group `MAURINOHDPLA-RG` (subnet privata `10.0.1.0/24`, utente `Bonoliadmin`), senza modificare alcun codice di motori, ingestion, preprocessing o benchmark.
+
+- **File creati:** `configs/azure.yaml`, `infrastructure/{spark-defaults.conf.template, setup_vm.sh, mount_storage.sh, start_master.sh, start_worker.sh, start_history_server.sh, sync_results.sh, README.md}`.
+- **Segreti:** nessuna password, chiave SSH o credenziale è presente nel repository.
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Storage condiviso** | Server **NFS** su `worker-1` (`10.0.1.7`) montato su `/mnt/kmer_storage` su tutte e 5 le VM | Verifica live di `MAURINOHDPLA-RG`: nessun Storage Account Azure presente, solo VM/dischi/NIC/PIP | Connettore `abfss://` / `blobfuse2` (non applicabile senza Storage Account) |
+| **Gestione dischi NVMe** | `nvme1n1` (`440 GB`) su `worker-1` → `/mnt/kmer_storage` (NFS); `nvme2n1` (`440 GB`) e `nvme1n1` (`220 GB`) su `VM-1..4` → `/mnt/spark_tmp` (`spark.local.dir`) | Hardware reale verificato: dischi `Microsoft NVMe Direct Disk v2` locali effimeri, velocissimi per dataset grandi e spill Spark, azzerati allo Stop/Deallocate | Salvare dataset grandi sul disco OS persistente (`30 GB`, solo `27 GB` liberi) |
+| **Persistenza risultati** | Script `sync_results.sh <backup\|restore>` che copia solo tabelle/metadati leggeri in `~/kmer_persistent` su `/` (escludendo `raw/sequences`, `processed/sequences`, `results/kmer_counts`) | Protegge risultati e log Spark dallo Stop/Deallocate senza saturare il disco OS da `30 GB` | Backup dell'intero `/mnt/kmer_storage` (esaurirebbe `/`) |
+| **Memoria Spark / DuckDB** | `driver_memory: 8g`, `executor_memory: 10g` (`4` core), `duckdb.memory_limit: 24GB` | RAM reale verificata con `free -h`: `worker-1` ha **31 GiB** (non 64 GB) e `VM-1..4` hanno **15 GiB** ciascuna | Valori nominali da mail (`50g`/`12g`), a rischio OOM su Python+Numba+JVM |
+| **Binari Spark** | Risoluzione dinamica di `SPARK_HOME` da `.venv` (`pyspark==3.5.10`) | Garantisce parità esatta di versione tra driver, worker e History Server senza download tarball da 400 MB | Download e manutenzione di una distribuzione Spark separata in `/opt/spark` |
+| **Omogeneità worker** | `start_worker.sh` blocca l'avvio su `10.0.1.7` (`worker-1`) salvo `ALLOW_MASTER_WORKER=1` | Preserva 4 worker omogenei (`VM-1..4`, 4 vCPU / 15 GiB) per Strong/Weak Scaling | Includere `worker-1` (16 vCPU / 31 GiB) tra gli executor Spark |
+
+### 3. Dettaglio dei file creati
+
+- `configs/azure.yaml`: parametri cluster (`storage_root: /mnt/kmer_storage`, `spark.master: spark://10.0.1.7:7077`, `driver_memory: 8g`, `executor_memory: 10g`, `executor_cores: 4`, `default_partitions: 16`, `spark.local.dir: /mnt/spark_tmp`, `duckdb.memory_limit: 24GB`).
+- `infrastructure/spark-defaults.conf.template`: template di riferimento allineato a `configs/azure.yaml`.
+- `infrastructure/setup_vm.sh <master|worker>`: provisioning idempotente Ubuntu 22.04 (OpenJDK 17, `git`, `curl`, `rsync`, `nfs-kernel-server`/`nfs-common`, `uv`, `uv sync` in `~/DistributedKmer`).
+- `infrastructure/mount_storage.sh <master|worker>`: rileva solo i dischi effimeri `Microsoft NVMe Direct Disk` (non tocca il disco OS `nvme0n1`), formatta/monta `ext4` se vuoti, esporta e monta NFSv4 su `10.0.1.0/24`.
+- `infrastructure/start_master.sh`, `start_worker.sh`, `start_history_server.sh`: wrapper `[start|stop|status]` su `spark-daemon.sh` di `pyspark==3.5.10`.
+- `infrastructure/sync_results.sh <backup|restore>`: backup/ripristino selettivo con `rsync -a --delete` su disco OS persistente.
+- `infrastructure/README.md`: runbook operativo completo in italiano (setup, sessione, tunnel SSH, scaling 1–4 worker, shutdown).
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Sintassi script shell | `chmod +x infrastructure/*.sh && bash -n infrastructure/*.sh` | **PASS** | Verificato localmente prima del commit (dettagli in riepilogo). |
+| Load config `azure.yaml` e dry-run runner | `.venv/bin/python -c ...` + `.venv/bin/python -m benchmarks.runner --config configs/azure.yaml --dry-run` | **PASS** | Verificato localmente (`222` esperimenti espansi). |
+| Smoke test `sync_results.sh` in `/tmp` | `STORAGE_DIR=/tmp/kmer_sync_src BACKUP_DIR=/tmp/kmer_sync_dst ./infrastructure/sync_results.sh ...` | **PASS** | Copia selettiva ed esclusione `processed/sequences` verificate. |
+| Regressione test offline config/runner | `.venv/bin/pytest -v tests/test_common.py tests/test_benchmarks.py -k "not spark"` | **PASS** | Zero regressioni su config e runner. |
+| Deploy reale e cluster Spark su 5 VM Azure | Runbook `infrastructure/README.md` | **NOT RUN** | Da eseguire dopo `git push` accendendo le 5 VM su `MAURINOHDPLA-RG`. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Discrepanza RAM mail vs hardware reale:** `worker-1` riporta `31 GiB` di RAM (non `64 GB`) e `VM-1..4` riportano `15 GiB`; tutti i limiti sono stati tarati sulle misure reali di `free -h`.
+- **Dischi NVMe effimeri:** i file in `/mnt/kmer_storage` e `/mnt/spark_tmp` vengono persi allo **Stop (Deallocate)**; `sync_results.sh backup` è obbligatorio a fine sessione.
+- **DuckDB su `VM-1`:** per il baseline single-worker 4 vCPU / 15 GiB va fermato lo Spark Worker su `VM-1` e ridotto `duckdb.memory_limit` (es. `12GB`).
 
 ---
 

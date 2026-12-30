@@ -1,0 +1,16 @@
+# Reference Spark Standalone defaults for the 5-VM Azure cluster (MAURINOHDPLA-RG).
+# These values mirror configs/azure.yaml (which src/common/spark.py applies at runtime).
+
+spark.master                     spark://10.0.1.7:7077
+spark.driver.host                10.0.1.7
+spark.driver.bindAddress         0.0.0.0
+spark.driver.memory              8g
+spark.executor.memory            10g
+spark.executor.cores             4
+spark.sql.shuffle.partitions     16
+spark.default.parallelism        16
+spark.local.dir                  /mnt/spark_tmp
+spark.eventLog.enabled           true
+spark.eventLog.dir               file:///mnt/kmer_storage/results/spark_event_logs
+spark.history.fs.logDirectory  file:///mnt/kmer_storage/results/spark_event_logs
+spark.ui.showConsoleProgress     false

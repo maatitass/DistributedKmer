@@ -1,0 +1,20 @@
+# Runtime configuration for the 5-VM Azure Spark Standalone cluster (MAURINOHDPLA-RG).
+storage_root: /mnt/kmer_storage
+spark_event_log_dir: null  # Defaults to /mnt/kmer_storage/results/spark_event_logs
+spark_extra_conf:
+  spark.driver.host: "10.0.1.7"
+  spark.driver.bindAddress: "0.0.0.0"
+  spark.local.dir: "/mnt/spark_tmp"
+  spark.ui.showConsoleProgress: "false"
+
+spark:
+  master: "spark://10.0.1.7:7077"
+  driver_memory: "8g"
+  executor_memory: "10g"
+  executor_cores: 4
+  default_partitions: 16
+  event_log_enabled: true
+
+duckdb:
+  threads: null
+  memory_limit: "24GB"
