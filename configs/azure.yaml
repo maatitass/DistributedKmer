@@ -5,6 +5,7 @@ spark_extra_conf:
   spark.driver.host: "10.0.1.7"
   spark.driver.bindAddress: "0.0.0.0"
   spark.local.dir: "/mnt/spark_tmp"
+  spark.executorEnv.PYTHONPATH: "/home/Bonoliadmin/DistributedKmer"
   spark.ui.showConsoleProgress: "false"
 
 spark:

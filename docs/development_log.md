@@ -815,6 +815,7 @@ Predisporre configurazione runtime e script di provisioning/gestione per eseguir
 - **Discrepanza RAM mail vs hardware reale:** `worker-1` riporta `31 GiB` di RAM (non `64 GB`) e `VM-1..4` riportano `15 GiB`; tutti i limiti sono stati tarati sulle misure reali di `free -h`.
 - **Dischi NVMe effimeri:** i file in `/mnt/kmer_storage` e `/mnt/spark_tmp` vengono persi allo **Stop (Deallocate)**; `sync_results.sh backup` è obbligatorio a fine sessione.
 - **DuckDB su `VM-1`:** per il baseline single-worker 4 vCPU / 15 GiB va fermato lo Spark Worker su `VM-1` e ridotto `duckdb.memory_limit` (es. `12GB`).
+- **Fix live `PYTHONPATH` sugli executor remoti:** nel primo smoke test `dev_smoke` su Azure, `ingestion`, `preprocessing`, `duckdb` (`0.681s`) e `spark_sql` (`8.215s`, `834280 / 702962`) sono riusciti al primo tentativo su NFS + Spark Standalone, mentre `spark_rdd` e `fastkmer` fallivano con `ModuleNotFoundError: No module named 'src'` sugli executor remoti (`10.0.1.5`). Risolto impostando `spark.executorEnv.PYTHONPATH: "/home/Bonoliadmin/DistributedKmer"` in `configs/azure.yaml` (e allineando `spark-defaults.conf.template` e `start_worker.sh`).
 
 ---
 

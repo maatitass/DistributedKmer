@@ -23,6 +23,7 @@ SPARK_HOME="$("${PYTHON_BIN}" -c "import pyspark, pathlib; print(pathlib.Path(py
 export SPARK_HOME
 export PYSPARK_PYTHON="${PYTHON_BIN}"
 export PYSPARK_DRIVER_PYTHON="${PYTHON_BIN}"
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 detect_private_ip() {
   local ip
