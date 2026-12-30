@@ -869,6 +869,58 @@ Calcolare i conteggi k-mer **per singolo campione** (`results/sample_counts/data
 
 ---
 
+## Fase 7 — Dashboard Interattive (Streamlit + Plotly + DuckDB)
+
+- **Data:** 2026-12-30
+- **Branch / Commit:** `main` (commit di chiusura fase)
+
+### 1. Obiettivo e perimetro
+
+Realizzare l'applicazione Streamlit multipagina in inglese basata su query DuckDB in sola lettura e grafici Plotly (100% offline), organizzata in **4 tab puliti** per ciascuna delle due dashboard di `SPEC.md` §19 (**Performance Analytics** e **Genomic Analytics**), senza mai rieseguire il conteggio dei k-mer durante la navigazione.
+
+- **File creati:** `dashboard/__init__.py`, `dashboard/queries.py`, `dashboard/app.py`, `dashboard/pages/1_performance.py`, `dashboard/pages/2_genomic.py`, `tests/test_dashboard.py`.
+- **Contratti invariati:** nessuna modifica a `src/common/`, ai motori o agli script di Fase 6.
+
+### 2. Decisioni progettuali e alternative scartate
+
+| Decisione | Scelta adottata | Motivazione | Alternativa scartata |
+|---|---|---|---|
+| **Separazione query / UI** | Tutte le letture DuckDB e metriche derivate in `dashboard/queries.py` | Testabile con `pytest` senza dipendere dalla UI Streamlit; riusa `analytics/sample_comparison.py` | SQL DuckDB incorporato direttamente nelle pagine Streamlit |
+| **Mappa geografica offline** | Plotly `px.scatter_geo` (`projection="natural earth"`) | Funziona 100% offline durante la demo all'esame senza tile server esterni | Mapbox / OpenStreetMap (richiedono connessione internet) |
+| **Speedup & DuckDB** | `compute_strong_scaling` restituisce `(distributed_df, duckdb_df)` separati | Rispetta `SPEC.md` §16: evita di mescolare Scale-Up DuckDB nello speedup Spark | Unica curva di speedup con baseline DuckDB |
+| **Ricerca k-mer** | Canonicalizzazione automatica + query DuckDB su `results/sample_counts/` + fallback su `top_kmers_json` | Copre sia il caso completo locale sia backup compatti Azure (`sync_results.sh`) segnalando il fallback in UI | Ricerca bloccata quando `sample_counts/` manca |
+| **Lingua e layout UI** | Interfaccia completamente in inglese con 4 tab (`st.tabs`) per pagina | Scelta confermata dall'utente, navigazione ordinata e compatta | Pagina unica lunga o widget extra non richiesti |
+
+### 3. Dettaglio dei file creati
+
+- `dashboard/queries.py`: `resolve_storage_root`, `get_storage_overview`, `load_experiments`, `load_stages`, `filter_experiments` (6 filtri `SPEC.md` §19.1), `aggregate_experiment_metrics` (`dropna=False` per preservare motori con campi FastKmer nulli), `compute_strong_scaling`, `compute_weak_scaling`, `compute_load_balance_metrics`, `get_failed_experiments`, `load_kmer_spectrum`, `load_quality_reports`, `parse_read_length_histogram` e `search_kmer`.
+- `dashboard/app.py`: home overview con `storage_root` attivo, contatori delle tabelle Parquet disponibili e guida sintetica alle due pagine.
+- `dashboard/pages/1_performance.py`: sidebar con 6 filtri + 4 tab (`Overview & Throughput`, `Scaling`, `Shuffle & Load Balance`, `Failures & History`).
+- `dashboard/pages/2_genomic.py`: sidebar dataset/k/oceano/campioni + slider opzionali depth/temperature + 4 tab (`Overview & Top K-mers`, `K-mer Spectrum`, `Read Quality`, `Environmental & Map`).
+- `tests/test_dashboard.py`: 12 test (unit test query/scaling/ricerca k-mer/fallback/storage vuoto + smoke test `streamlit.testing.v1.AppTest` su tutte e 3 le pagine sia con fixture sia con storage vuoto).
+
+### 4. Verifiche eseguite
+
+| Verifica | Comando | Esito | Note |
+|---|---|---|---|
+| Test unitari & smoke `AppTest` Fase 7 | `uv run pytest -v tests/test_dashboard.py` | **PASS** | `12 passed in 2.84s` (dopo fix asserzione `pytest.approx` su lista invece che Series pandas). |
+| Verifica manuale interattiva browser | `uv run streamlit run dashboard/app.py` | **NOT RUN** | Da eseguire manualmente dall'utente sui dati reali `dev` + `dev_smoke`. |
+
+### 5. Limiti noti, bug risolti e compromessi
+
+- **Risolto:** in `tests/test_dashboard.py`, `(lb_df["skew_ratio"] == pytest.approx(scalar)).all()` falliva per semantica pandas/pytest; sostituito con confronto tra liste (`tolist()`).
+- Su backup compatti Azure privi di `results/sample_counts/`, la ricerca k-mer copre solo i top-N (`100`) salvati in `sample_summary.parquet`, con banner informativo esplicito in UI.
+- I marker della mappa `scatter_geo` usano `total_kmers.clip(lower=1)` così i campioni con `0` k-mer validi restano visualizzabili senza errori.
+
+### 6. Domande tipiche per l'orale
+
+1. **Perché `aggregate_experiment_metrics` usa `groupby(..., dropna=False)`?**
+   DuckDB, Spark SQL e Spark RDD non hanno valori per `m`, `partitioning_mode` e `use_numba` (sono `null`); con il default `dropna=True` di pandas verrebbero silenziosamente scartati dai grafici.
+2. **Perché il confronto con DuckDB è separato dallo speedup Spark?**
+   Lo speedup misura il guadagno di parallelismo della stessa implementazione al crescere dei worker (`T(1)/T(p)`). DuckDB è un motore centralizzato diverso (baseline Scale-Up) e va riportato a parte per chiarezza metodologica (`SPEC.md` §16).
+
+---
+
 ## Template per le fasi successive
 
 Copia e compila questa sezione al termine di ogni nuova fase:
