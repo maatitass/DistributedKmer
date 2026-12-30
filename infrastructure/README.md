@@ -1,65 +1,47 @@
-# Stage Cloud — Infrastruttura Azure (`MAURINOHDPLA-RG`)
+# Runbook Azure — Uso Quotidiano ed Esperimenti (`MAURINOHDPLA-RG`)
 
-Guida operativa per configurare, avviare e spegnere il cluster **Apache Spark 3.5.10 Standalone** sulle 5 VM Ubuntu 22.04.5 LTS assegnate in `MAURINOHDPLA-RG` (VNet `10.0.0.0/16`, subnet `10.0.1.0/24`, utente `Bonoliadmin`).
+Solo i comandi che servono **ogni volta** per accendere il cluster, preparare i dataset, lanciare i benchmark e spegnere tutto senza perdere i risultati.
 
-> **Importante:** in `MAURINOHDPLA-RG` non è presente un Azure Storage Account; lo storage condiviso è realizzato via **NFS** ospitato su `worker-1` (`10.0.1.7`) su un disco NVMe locale effimero (`440 GB`) montato in `/mnt/kmer_storage` su tutte e 5 le VM.
+> **Attenzione:** `MAURINOHDPLA-RG` è condiviso con altri gruppi. Tocca **solo** le 5 VM con `Bonoli` nel nome (in *Macchine virtuali* filtra per `Bonoli`). I dischi NVMe (`/mnt/kmer_storage` e `/mnt/spark_tmp`) sono **effimeri** e si azzerano ad ogni **Arresta (Deallocate)**.
 
----
-
-## 1. Hardware reale verificato
-
-| VM | IP pubblico | IP privato | CPU | RAM reale | Disco OS persistente (`/`) | NVMe locali (effimeri!) | Ruolo |
-|---|---|---|---:|---:|---:|---|---|
-| `my-Bonoli-vm-worker-1` | `51.124.47.111` *(verifica in Overview se cambia)* | `10.0.1.7` | 16 vCPU | **31 GiB** | 30 GB (~27 GB liberi) | 2 × 440 GB (`Microsoft NVMe Direct Disk v2`) | Spark Master (`7077`, UI `8080`), Driver, History Server (`18080`), Runner, **NFS Server**, DuckDB Scale-Up |
-| `MY-BONOLI-VM-VM-1` | Dinamico *(non necessario)* | `10.0.1.6` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 1 (+ DuckDB 4 vCPU a cluster fermo) |
-| `my-Bonoli-vm-VM-2` | Dinamico *(non necessario)* | `10.0.1.4` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 2 |
-| `my-Bonoli-vm-VM-3` | Dinamico *(non necessario)* | `10.0.1.8` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 3 |
-| `my-Bonoli-vm-VM-4` | Dinamico *(non necessario)* | `10.0.1.5` | 4 vCPU | **15 GiB** | 30 GB | 1 × 220 GB (`Microsoft NVMe Direct Disk v2`) | Spark Worker 4 |
-
-- **Resource Group condiviso:** `MAURINOHDPLA-RG` contiene anche risorse di altri gruppi (Broglio, Sormani, PuckTrick, ecc.). Tocca **solo** le 5 VM con `Bonoli` nel nome: puoi avviarle/fermarle tutte insieme da **Macchine virtuali** filtrando per `Bonoli`.
-- **IP interni fissi:** usa sempre `10.0.1.x` tra le VM (gli IP pubblici di `VM-1..4` sono dinamici).
-- **Accesso SSH dal Mac:** ti basta collegarti solo a `worker-1` (`ssh Bonoliadmin@51.124.47.111`); da lì controlli tutte le altre 4 VM.
-- **Dischi NVMe effimeri:** vengono **azzerati ad ogni Stop (Deallocate)** dal Portale Azure. Prima di spegnere le VM esegui sempre `./infrastructure/sync_results.sh backup` (salva solo risultati e metadati leggeri in `~/kmer_persistent` su `/`, escludendo `raw/sequences`, `processed/sequences` e `results/kmer_counts`).
-- **Riutilizzo binari Spark:** gli script risolvono `SPARK_HOME` direttamente dal package `pyspark==3.5.10` dentro `.venv` (zero download tarball esterni e stessa versione tra driver, worker e History Server).
-- **Omogeneità worker:** `start_worker.sh` rifiuta di avviare un worker su `10.0.1.7` (`worker-1`) salvo override esplicito `ALLOW_MASTER_WORKER=1`.
+| VM | IP pubblico | IP privato | Risorse reali | Ruolo |
+|---|---|---|---|---|
+| `my-Bonoli-vm-worker-1` | `51.124.47.111` *(verifica in Overview)* | `10.0.1.7` | 16 vCPU, 31 GiB, 2 × 440 GB NVMe | Master, Driver, History Server, NFS, Runner, DuckDB Scale-Up |
+| `MY-BONOLI-VM-VM-1` | Dinamico | `10.0.1.6` | 4 vCPU, 15 GiB, 220 GB NVMe | Spark Worker 1 (+ DuckDB 4 vCPU a worker fermo) |
+| `my-Bonoli-vm-VM-2` | Dinamico | `10.0.1.4` | 4 vCPU, 15 GiB, 220 GB NVMe | Spark Worker 2 |
+| `my-Bonoli-vm-VM-3` | Dinamico | `10.0.1.8` | 4 vCPU, 15 GiB, 220 GB NVMe | Spark Worker 3 |
+| `my-Bonoli-vm-VM-4` | Dinamico | `10.0.1.5` | 4 vCPU, 15 GiB, 220 GB NVMe | Spark Worker 4 |
 
 ---
 
-## 2. Configurazione una-tantum (primo setup)
+## 1. Avvio sessione (ogni volta)
 
-Accendi tutte e 5 le VM dal Portale Azure, poi collegati a `worker-1`:
+1. Sul **Portale Azure** → **Macchine virtuali** → filtra `Bonoli` → seleziona tutte e 5 le VM → **Avvia** (*Start*). Attendi che siano tutte **In esecuzione**.
+2. Dal Mac collegati **solo a `worker-1`**:
+   ```bash
+   ssh Bonoliadmin@51.124.47.111
+   ```
+3. Dentro `worker-1`, monta NVMe/NFS, ripristina i risultati salvati e avvia Spark (~15 secondi):
+   ```bash
+   export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+   export PATH="$HOME/.local/bin:$PATH"
+   cd ~/DistributedKmer
 
-```bash
-ssh Bonoliadmin@51.124.47.111
-```
+   ./infrastructure/mount_storage.sh master
+   ./infrastructure/sync_results.sh restore
 
-### 2.1 Chiave SSH da `worker-1` verso `VM-1..4`
+   for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
+     ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/mount_storage.sh worker"
+   done
 
-```bash
-ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
-for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh-copy-id Bonoliadmin@"$ip"
-done
-```
+   ./infrastructure/start_master.sh start
+   ./infrastructure/start_history_server.sh start
+   for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
+     ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/start_worker.sh start"
+   done
+   ```
 
-### 2.2 Clone del repository nello stesso path (`~/DistributedKmer`) e provisioning
-
-> `PYSPARK_PYTHON` deve puntare allo stesso path assoluto su tutte le 5 VM (`/home/Bonoliadmin/DistributedKmer/.venv/bin/python`).
-
-```bash
-# Su worker-1
-git clone https://github.com/maatitass/DistributedKmer.git ~/DistributedKmer
-cd ~/DistributedKmer
-./infrastructure/setup_vm.sh master
-
-# Sui 4 worker (VM-1..4)
-for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh Bonoliadmin@"$ip" "git clone https://github.com/maatitass/DistributedKmer.git ~/DistributedKmer && ~/DistributedKmer/infrastructure/setup_vm.sh worker"
-done
-```
-
-Per aggiornare il codice in seguito:
-
+*(Opzionale — solo se hai fatto `git push` dal Mac per aggiornare il codice)*:
 ```bash
 git -C ~/DistributedKmer pull
 for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
@@ -69,45 +51,7 @@ done
 
 ---
 
-## 3. Avvio di ogni sessione (dopo Start dal Portale Azure)
-
-Poiché gli NVMe locali sono effimeri, riesegui `mount_storage.sh` ad ogni riavvio delle VM (è idempotente):
-
-```bash
-# 1. Su worker-1: monta i 2 NVMe da 440 GB (/mnt/kmer_storage + /mnt/spark_tmp) ed esporta NFS
-cd ~/DistributedKmer
-./infrastructure/mount_storage.sh master
-
-# 2. Ripristina eventuali risultati/metadati salvati nella sessione precedente
-./infrastructure/sync_results.sh restore
-
-# 3. Su VM-1..4: monta NVMe 220 GB (/mnt/spark_tmp) e NFS (/mnt/kmer_storage)
-for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/mount_storage.sh worker"
-done
-
-# 4. Verifica visibilità condivisa dello storage
-echo "ok" > /mnt/kmer_storage/.nfs_check
-for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh Bonoliadmin@"$ip" "cat /mnt/kmer_storage/.nfs_check"
-done
-rm -f /mnt/kmer_storage/.nfs_check
-
-# 5. Avvia Master e History Server su worker-1
-./infrastructure/start_master.sh start
-./infrastructure/start_history_server.sh start
-
-# 6. Avvia i 4 worker omogenei (VM-1..4)
-for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
-  ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/start_worker.sh start"
-done
-```
-
----
-
-## 4. Tunnel SSH dal Mac per le UI
-
-Non esporre mai le porte Spark o Streamlit pubblicamente. Dal Mac apri un tunnel SSH verso `worker-1`:
+## 2. Tunnel SSH dal Mac (opzionale, per Spark UI)
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 \
@@ -116,65 +60,117 @@ ssh -L 8080:127.0.0.1:8080 \
     Bonoliadmin@51.124.47.111
 ```
 
-Poi apri nel browser locale:
-- **Spark Master UI:** `http://localhost:8080` (verifica che i worker risultino `ALIVE`)
-- **Spark History Server:** `http://localhost:18080`
-- **Streamlit Dashboard** *(quando pronta in Fase 7)*: `http://localhost:8501`
+- Spark Master UI: `http://localhost:8080` (verifica 4 worker `ALIVE`)
+- Spark History Server: `http://localhost:18080`
+- Dashboard Streamlit *(Fase 7)*: `http://localhost:8501`
 
 ---
 
-## 5. Smoke test `dev` end-to-end sul cluster
+## 3. Preparare i dataset su `/mnt/kmer_storage`
 
-Da `worker-1` (`~/DistributedKmer`):
-
+### Dataset veloce `dev` (per smoke test)
 ```bash
-export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-export PATH="$HOME/.local/bin:$PATH"
-
+cd ~/DistributedKmer
 uv run python -m ingestion.ena --config configs/azure.yaml --projects PRJEB1787 --max-runs 2 --max-reads 2000
-uv run python -m preprocessing.conversion --config configs/azure.yaml --dataset-id dev --description "Azure smoke dev slice"
-uv run python -m benchmarks.runner --config configs/azure.yaml --suite dev_smoke --overwrite
+uv run python -m preprocessing.conversion --config configs/azure.yaml --dataset-id dev --description "Azure dev slice"
 ```
 
-Controlla anche la presenza dei file in `/mnt/kmer_storage/results/benchmarks/` e `/mnt/kmer_storage/results/spark_event_logs/`.
+### Dataset grandi per i benchmark (`small`, `medium`, `large`, `small_2x`, `small_4x`, `extra_large`, `stress`)
+Scarica run completi da ENA (senza `--max-reads`), poi crea i manifest JSON leggeri con `--dataset-id` e `--run-ids` (zero duplicazione di Parquet):
+
+```bash
+# Scarica N run completi (oppure specifica run precisi con --run-ids ERR... ERR...)
+uv run python -m ingestion.ena --config configs/azure.yaml --projects PRJEB1787 --max-runs 4
+
+# Converte tutto raw/ in Parquet e crea il manifest per tutti i run
+uv run python -m preprocessing.conversion --config configs/azure.yaml --dataset-id small --description "Tara Oceans small"
+
+# Oppure crea un manifest su un sottoinsieme di run già convertiti (es. small / medium / large)
+uv run python -m preprocessing.conversion --config configs/azure.yaml --dataset-id medium --run-ids ERR1,ERR2,ERR3 --description "Tara Oceans medium"
+```
 
 ---
 
-## 6. Gestione `1, 2, 3, 4` worker (Strong/Weak Scaling) e DuckDB
+## 4. Lanciare gli esperimenti
 
-Usa la tabella IP fissi (`VM-1=10.0.1.6`, `VM-2=10.0.1.4`, `VM-3=10.0.1.8`, `VM-4=10.0.1.5`) per tenere attivi esattamente *N* worker omogenei:
+### Suite disponibili in `configs/experiments.yaml`
+
+| Suite | Dataset richiesti | Worker Spark | Cosa misura |
+|---|---|---|---|
+| `dev_smoke` | `dev` | 4 *(o 1)* | Smoke test rapido su tutti i 4 motori (`fastkmer` `lpt`/`hash`) |
+| `engine_comparison` | `small` | 4 *(+ DuckDB)* | Confronto diretto `duckdb`, `spark_sql`, `spark_rdd`, `fastkmer` |
+| `dataset_scaling` | `small`, `medium`, `large` | 4 *(+ DuckDB)* | Scalabilità al crescere del dataset |
+| `strong_scaling` | `medium` | **1, 2, 3, 4** *(+ DuckDB)* | Tempo e speedup variando il numero di worker |
+| `weak_scaling` | `small`, `small_2x`, `small_4x` | **1, 2, 4** | Dataset proporzionale al numero di worker |
+| `partitioning` | `medium` | 4 | `fastkmer` variando `m`, `lpt`/`hash`, `use_numba`, partizioni |
+| `stress_test` | `extra_large`, `stress` | 4 | Limiti e stabilità di `fastkmer` e `spark_sql` |
+
+### Comandi principali (da `worker-1`, in `~/DistributedKmer`)
 
 ```bash
-# Esempio: passa a 2 worker (attivi VM-1 e VM-2, fermi VM-3 e VM-4)
+# 1. Anteprima senza eseguire (controlla ID, motori, dataset e worker)
+uv run python -m benchmarks.runner --config configs/azure.yaml --suite dev_smoke --dry-run
+
+# 2. Esegui una suite (salta automaticamente i run già OK -> riprendibile!)
+uv run python -m benchmarks.runner --config configs/azure.yaml --suite dev_smoke
+
+# 3. Riesegui forzando la sovrascrittura delle righe già OK
+uv run python -m benchmarks.runner --config configs/azure.yaml --suite dev_smoke --overwrite
+
+# 4. Filtra per motore e/o dataset (utile per run selettivi o scaling)
+uv run python -m benchmarks.runner --config configs/azure.yaml --suite engine_comparison --engine fastkmer --dataset small
+```
+
+### Variare il numero di worker (`1, 2, 3, 4`) per `strong_scaling` / `weak_scaling`
+
+```bash
+# Esempio: lascia accesi solo 2 worker (VM-1=10.0.1.6, VM-2=10.0.1.4)
 ssh Bonoliadmin@10.0.1.8 "~/DistributedKmer/infrastructure/start_worker.sh stop"
 ssh Bonoliadmin@10.0.1.5 "~/DistributedKmer/infrastructure/start_worker.sh stop"
-ssh Bonoliadmin@10.0.1.6 "~/DistributedKmer/infrastructure/start_worker.sh status"
-ssh Bonoliadmin@10.0.1.4 "~/DistributedKmer/infrastructure/start_worker.sh status"
+
+# Per riaccenderli tutti e 4
+for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
+  ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/start_worker.sh start"
+done
 ```
 
-- **DuckDB Scale-Up (16 vCPU, 31 GiB):** su `worker-1`, con `configs/azure.yaml` (`memory_limit: "24GB"`).
-- **DuckDB single-worker (4 vCPU, 15 GiB):** su `VM-1` (`10.0.1.6`) **a worker Spark fermo**, sovrascrivendo la memoria (es. config temporanea o `duckdb.memory_limit: "12GB"`).
+- **DuckDB Scale-Up (16 vCPU, 31 GiB):** esegui direttamente su `worker-1` con `configs/azure.yaml` (`memory_limit: "24GB"`).
+- **DuckDB single-worker (4 vCPU, 15 GiB):** esegui su `VM-1` (`10.0.1.6`) **con lo Spark Worker fermo** e `memory_limit: "12GB"`.
+
+### Controllare subito risultati ed eventuali errori
+
+```bash
+uv run python -c "
+import pyarrow.parquet as pq
+rows = pq.read_table('/mnt/kmer_storage/results/benchmarks/experiments.parquet').to_pylist()
+for r in rows:
+    t = f\"{r['execution_time_sec']:.2f}s\" if r['execution_time_sec'] is not None else 'n/a'
+    print(f\"[{r['status']}] {r['engine']:9s} mode={str(r['partitioning_mode']):4s} ds={r['dataset_id']} w={r['workers']} p={r['partitions']} t={t} kmers={r['total_kmers']}/{r['distinct_kmers']} shuffleW={r['shuffle_write_bytes']}B\")
+    if r['status'] != 'OK':
+        print('   ERR:', r['error_message'][:300])
+"
+```
 
 ---
 
-## 7. Chiusura sessione (obbligatoria!)
+## 5. Chiusura sessione (OBBLIGATORIO ogni volta)
 
 ```bash
-# 1. Ferma worker, Master e History Server
 for ip in 10.0.1.6 10.0.1.4 10.0.1.8 10.0.1.5; do
   ssh Bonoliadmin@"$ip" "~/DistributedKmer/infrastructure/start_worker.sh stop"
 done
 ~/DistributedKmer/infrastructure/start_history_server.sh stop
 ~/DistributedKmer/infrastructure/start_master.sh stop
-
-# 2. Salva risultati e metadati sul disco persistente (/)
 ~/DistributedKmer/infrastructure/sync_results.sh backup
 ```
 
-*(Opzionale, dal Mac)* copia una copia di sicurezza dei risultati in locale:
-
+*(Opzionale, dal Mac)* copia una copia locale dei risultati:
 ```bash
 scp -r Bonoliadmin@51.124.47.111:~/kmer_persistent ./azure_backup/
 ```
 
-3. Vai sul **Portale Azure** → `MAURINOHDPLA-RG` → esegui **Stop** su **tutte e 5 le VM** verificando che lo stato sia **`Stopped (deallocated)`** (altrimenti continuano a consumare crediti).
+Infine vai sul **Portale Azure** → **Macchine virtuali** → filtra `Bonoli` → seleziona tutte e 5 le VM → **Arresta** (*Stop*), verificando che passino a **`Stopped (deallocated)`**.
+
+---
+
+*Solo su una VM ricreata da zero: vedi `./infrastructure/setup_vm.sh <master|worker>`.*
