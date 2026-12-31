@@ -14,6 +14,7 @@ from dashboard.queries import (
     compute_load_balance_metrics,
     compute_strong_scaling,
     compute_weak_scaling,
+    display_engine_name,
     filter_experiments,
     get_failed_experiments,
     get_storage_overview,
@@ -23,6 +24,7 @@ from dashboard.queries import (
     load_stages,
     parse_read_length_histogram,
     search_kmer,
+    shorten_stage_name,
 )
 from src.common.kmer_utils import reverse_complement
 from tests.fixtures.generate_fixtures import DATASET_ID, generate_all_fixtures
@@ -312,3 +314,17 @@ def test_streamlit_pages_smoke_on_empty_storage(
     at = AppTest.from_file(str(REPO_ROOT / rel_path), default_timeout=30)
     at.run()
     assert not at.exception, f"{rel_path} raised on empty storage: {at.exception}"
+
+
+def test_display_engine_name_and_shorten_stage_name() -> None:
+    assert display_engine_name("duckdb") == "DuckDB"
+    assert display_engine_name("fastkmer (lpt)") == "FastKmer (LPT)"
+    assert display_engine_name("fastkmer (hash, no-numba)") == "FastKmer (Hash, No Numba)"
+    assert display_engine_name("spark_sql") == "Spark SQL"
+
+    assert shorten_stage_name("parquet at NativeMethodAccessorImpl.java:0") == "parquet"
+    assert (
+        shorten_stage_name("first at /Users/me/DistributedKmer/src/spark_sql/engine.py:93")
+        == "first (engine.py:93)"
+    )
+    assert shorten_stage_name("aggregate_kmers") == "aggregate_kmers"

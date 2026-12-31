@@ -903,12 +903,13 @@ Realizzare l'applicazione Streamlit multipagina in inglese basata su query DuckD
 
 | Verifica | Comando | Esito | Note |
 |---|---|---|---|
-| Test unitari & smoke `AppTest` Fase 7 | `uv run pytest -v tests/test_dashboard.py` | **PASS** | `12 passed in 2.84s` (dopo fix asserzione `pytest.approx` su lista invece che Series pandas). |
-| Verifica manuale interattiva browser | `uv run streamlit run dashboard/app.py` | **NOT RUN** | Da eseguire manualmente dall'utente sui dati reali `dev` + `dev_smoke`. |
+| Test unitari & smoke `AppTest` Fase 7 | `uv run pytest -v tests/test_dashboard.py` | **PASS** | `12 passed in 2.84s` (dopo fix asserzione `pytest.approx` su lista); `13 passed in 3.11s` dopo restyling UI e helper `display_engine_name`/`shorten_stage_name`. |
+| Verifica manuale interattiva browser | `uv run streamlit run dashboard/app.py` | **PARTIAL** | Prima ispezione Chrome ha individuato il bug del footer Home residuo sotto `performance`, etichette lunghe e tabelle grezze; dopo il restyling (`st.navigation` + tema + layout compatto), la seconda ispezione Chrome è andata in timeout sul dialogo `Allow remote debugging?`. |
 
 ### 5. Limiti noti, bug risolti e compromessi
 
 - **Risolto:** in `tests/test_dashboard.py`, `(lb_df["skew_ratio"] == pytest.approx(scalar)).all()` falliva per semantica pandas/pytest; sostituito con confronto tra liste (`tolist()`).
+- **Risolto (restyling UI & `st.navigation`):** sostituito il multipage implicito con `st.navigation([st.Page(...)])` in `dashboard/app.py` per eliminare il leak della sezione Home sotto `1_performance.py` e avere nomi sidebar leggibili con icone (`Overview`, `Performance Analytics`, `Genomic Analytics`). Aggiunto tema sobrio in `.streamlit/config.toml`, palette semantica fissa per motore (`ENGINE_COLORS`), selettore singolo `Dataset`/`k` in sidebar con filtri secondari dentro `st.expander`, etichette corte sugli assi senza pipe né SHA1, grafici compatti affiancati con valori sulle barre, tabelle formattate con `st.column_config` e barre orizzontali per i top k-mer da 21 bp.
 - Su backup compatti Azure privi di `results/sample_counts/`, la ricerca k-mer copre solo i top-N (`100`) salvati in `sample_summary.parquet`, con banner informativo esplicito in UI.
 - I marker della mappa `scatter_geo` usano `total_kmers.clip(lower=1)` così i campioni con `0` k-mer validi restano visualizzabili senza errori.
 

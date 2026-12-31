@@ -34,6 +34,7 @@ __all__ = [
     "compute_load_balance_metrics",
     "compute_strong_scaling",
     "compute_weak_scaling",
+    "display_engine_name",
     "filter_experiments",
     "format_engine_label",
     "get_failed_experiments",
@@ -46,6 +47,7 @@ __all__ = [
     "parse_read_length_histogram",
     "resolve_storage_root",
     "search_kmer",
+    "shorten_stage_name",
     "summarize_by_ocean",
 ]
 
@@ -159,6 +161,43 @@ def _add_engine_label(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out["engine_label"] = out.apply(format_engine_label, axis=1)
     return out
+
+
+_ENGINE_DISPLAY_MAP = {
+    "duckdb": "DuckDB",
+    "spark_sql": "Spark SQL",
+    "spark_rdd": "Spark RDD",
+    "fastkmer": "FastKmer",
+    "fastkmer (lpt)": "FastKmer (LPT)",
+    "fastkmer (hash)": "FastKmer (Hash)",
+    "fastkmer (lpt, no-numba)": "FastKmer (LPT, No Numba)",
+    "fastkmer (hash, no-numba)": "FastKmer (Hash, No Numba)",
+}
+
+
+def display_engine_name(engine_label: str) -> str:
+    """Convert an internal engine label into a concise human-readable display name."""
+    raw = str(engine_label).strip()
+    mapped = _ENGINE_DISPLAY_MAP.get(raw.lower())
+    if mapped is not None:
+        return mapped
+    return raw.replace("_", " ").title()
+
+
+def shorten_stage_name(stage_name: str) -> str:
+    """Strip verbose JVM/file-path suffixes from Spark stage names for compact charts."""
+    raw = str(stage_name).strip()
+    if " at " not in raw:
+        return raw[:48]
+    head, tail = raw.split(" at ", 1)
+    head = head.strip()
+    tail = tail.strip()
+    if tail.endswith(".java:0") or "NativeMethodAccessorImpl" in tail:
+        return head[:48]
+    # Keep just filename:line for Python stack locations.
+    if "/" in tail:
+        tail = tail.rsplit("/", 1)[-1]
+    return f"{head} ({tail})"[:56]
 
 
 # --- Performance Analytics ---
