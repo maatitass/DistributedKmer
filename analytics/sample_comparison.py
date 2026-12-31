@@ -200,9 +200,16 @@ def build_top_kmers_table(summary_df: pd.DataFrame, *, top_n: int = 20) -> pd.Da
 
 
 def compare_top_kmers_matrix(
-    summary_df: pd.DataFrame, *, top_n: int = 15
+    summary_df: pd.DataFrame,
+    *,
+    top_n: int = 15,
+    rank_by: str = "relative_frequency",
 ) -> pd.DataFrame:
-    """Select top_n k-mers by mean relative frequency across samples and fill a full grid."""
+    """Select top_n k-mers across samples and fill a full (kmer, sample) grid."""
+    if rank_by not in ("relative_frequency", "count"):
+        raise ValueError(
+            f"Unsupported rank_by={rank_by!r}; expected 'relative_frequency' or 'count'."
+        )
     if summary_df.empty or top_n < 1:
         return pd.DataFrame(columns=_MATRIX_COLUMNS)
 
@@ -217,20 +224,29 @@ def compare_top_kmers_matrix(
     }
     num_samples = len(sample_ids)
 
-    # Average over all selected samples (absent k-mers contribute 0.0) for fair ranking.
+    # Average relative frequency over all selected samples (absent k-mers contribute 0.0)
+    # when ranking by relative frequency; sum raw counts when ranking by raw count.
     lookup: dict[tuple[str, str], tuple[int, float]] = {}
     freq_sums: dict[str, float] = {}
+    count_sums: dict[str, int] = {}
     for row in expanded.to_dict(orient="records"):
         key = (str(row["kmer"]), str(row["sample_id"]))
         count = int(row["count"])
         rel_freq = float(row["relative_frequency"])
         lookup[key] = (count, rel_freq)
         freq_sums[key[0]] = freq_sums.get(key[0], 0.0) + rel_freq
+        count_sums[key[0]] = count_sums.get(key[0], 0) + count
 
-    selected_kmers = sorted(
-        freq_sums.keys(),
-        key=lambda km: (-(freq_sums[km] / num_samples), km),
-    )[:top_n]
+    if rank_by == "count":
+        selected_kmers = sorted(
+            count_sums.keys(),
+            key=lambda km: (-count_sums[km], km),
+        )[:top_n]
+    else:
+        selected_kmers = sorted(
+            freq_sums.keys(),
+            key=lambda km: (-(freq_sums[km] / num_samples), km),
+        )[:top_n]
 
     records: list[dict] = []
     for kmer in selected_kmers:

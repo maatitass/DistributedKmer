@@ -14,8 +14,10 @@ from analytics.sample_comparison import (
     summarize_by_ocean,
 )
 from src.common.config import load_config
+from src.common.datasets import load_dataset_manifest
 from src.common.kmer_utils import canonical_kmer
 from src.common.paths import (
+    dataset_manifest_path,
     experiments_path,
     is_remote_uri,
     join_storage_path,
@@ -23,6 +25,7 @@ from src.common.paths import (
     processed_samples_dir,
     quality_reports_dir,
     sample_counts_dir,
+    sample_summary_path,
     stages_path,
 )
 from src.common.schemas import get_schema
@@ -31,6 +34,7 @@ __all__ = [
     "aggregate_experiment_metrics",
     "build_top_kmers_table",
     "compare_top_kmers_matrix",
+    "compute_dataset_scaling",
     "compute_load_balance_metrics",
     "compute_strong_scaling",
     "compute_weak_scaling",
@@ -48,6 +52,7 @@ __all__ = [
     "resolve_storage_root",
     "search_kmer",
     "shorten_stage_name",
+    "storage_mtime_token",
     "summarize_by_ocean",
 ]
 
@@ -57,6 +62,9 @@ _FAILED_COLUMNS = [
     "engine",
     "dataset_id",
     "k",
+    "m",
+    "partitioning_mode",
+    "use_numba",
     "workers",
     "partitions",
     "cluster_config",
@@ -84,6 +92,32 @@ def resolve_storage_root(
     if storage_root is not None and str(storage_root).strip():
         return str(storage_root)
     return str(load_config(config_path)["storage_root"])
+
+
+def _path_mtime_ns(path: str | Path, *, is_dir: bool = False) -> int:
+    local_path = Path(str(path))
+    if is_dir:
+        if not local_path.is_dir():
+            return 0
+        mtimes = [p.stat().st_mtime_ns for p in local_path.glob("*.parquet") if p.is_file()]
+        return max(mtimes, default=0)
+    if local_path.is_file():
+        return local_path.stat().st_mtime_ns
+    return 0
+
+
+def storage_mtime_token(storage_root: str | Path) -> tuple[int, ...]:
+    """Return a lightweight mtime fingerprint so Streamlit caches refresh on new Parquet files."""
+    if is_remote_uri(str(storage_root)):
+        return (0,)
+    return (
+        _path_mtime_ns(experiments_path(storage_root)),
+        _path_mtime_ns(stages_path(storage_root)),
+        _path_mtime_ns(sample_summary_path(storage_root)),
+        _path_mtime_ns(kmer_spectrum_path(storage_root)),
+        _path_mtime_ns(processed_samples_dir(storage_root), is_dir=True),
+        _path_mtime_ns(quality_reports_dir(storage_root), is_dir=True),
+    )
 
 
 def _parquet_glob_if_present(path: str | Path) -> str | None:
@@ -359,11 +393,16 @@ def compute_strong_scaling(
     if ok_df.empty:
         return pd.DataFrame(columns=dist_cols), pd.DataFrame(columns=duck_cols)
 
-    # Distributed Spark engines
+    # Distributed Spark engines (prefer dedicated strong_scaling_* suite runs when present).
     dist_raw = ok_df[ok_df["engine"] != "duckdb"].copy()
     if dist_raw.empty:
         dist_df = pd.DataFrame(columns=dist_cols)
     else:
+        explicit_dist = dist_raw[
+            dist_raw["experiment_id"].astype(str).str.startswith("strong_scaling_")
+        ]
+        if not explicit_dist.empty:
+            dist_raw = explicit_dist
         dist_raw = _add_engine_label(dist_raw)
         dist_df = (
             dist_raw.groupby(
@@ -407,11 +446,16 @@ def compute_strong_scaling(
         dist_df["efficiency"] = efficiencies
         dist_df = dist_df[dist_cols]
 
-    # DuckDB Scale-Up reference (never mixed into Spark speedup)
+    # DuckDB Scale-Up reference (never mixed into Spark speedup).
     duck_raw = ok_df[ok_df["engine"] == "duckdb"].copy()
     if duck_raw.empty:
         duck_df = pd.DataFrame(columns=duck_cols)
     else:
+        explicit_duck = duck_raw[
+            duck_raw["experiment_id"].astype(str).str.startswith("strong_scaling_")
+        ]
+        if not explicit_duck.empty:
+            duck_raw = explicit_duck
         duck_df = (
             duck_raw.groupby(
                 ["dataset_id", "k", "cores", "cluster_config"],
@@ -430,6 +474,109 @@ def compute_strong_scaling(
         )[duck_cols]
 
     return dist_df, duck_df
+
+
+def compute_dataset_scaling(
+    df: pd.DataFrame,
+    *,
+    k: int | None = None,
+    workers: list[int] | None = None,
+) -> pd.DataFrame:
+    """Return one clean time-vs-size series per engine across datasets (no zigzags)."""
+    out_cols = [
+        "engine",
+        "engine_label",
+        "dataset_id",
+        "dataset_size_uncompressed_bytes",
+        "workers",
+        "cores",
+        "median_time_sec",
+        "min_time_sec",
+        "max_time_sec",
+        "repetitions",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    ok_df = df[
+        (df["status"] == "OK")
+        & df["execution_time_sec"].notna()
+        & (df["execution_time_sec"] > 0)
+    ].copy()
+    if k is not None:
+        ok_df = ok_df[ok_df["k"] == k]
+    if workers:
+        ok_df = ok_df[(ok_df["engine"] == "duckdb") | ok_df["workers"].isin(workers)]
+    if ok_df.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    explicit = ok_df[ok_df["experiment_id"].astype(str).str.startswith("dataset_scaling_")]
+    candidate = _add_engine_label(explicit if not explicit.empty else ok_df)
+
+    grouped = (
+        candidate.groupby(
+            [
+                "engine",
+                "engine_label",
+                "dataset_id",
+                "dataset_size_uncompressed_bytes",
+                "workers",
+                "cores",
+                "m",
+                "partitions",
+                "cluster_config",
+            ],
+            as_index=False,
+            dropna=False,
+        )
+        .agg(
+            median_time_sec=("execution_time_sec", "median"),
+            min_time_sec=("execution_time_sec", "min"),
+            max_time_sec=("execution_time_sec", "max"),
+            repetitions=("execution_time_sec", "count"),
+        )
+    )
+
+    if explicit.empty:
+        # Fallback: pick a single homogeneous config per engine spanning >= 2 datasets.
+        selected_parts: list[pd.DataFrame] = []
+        cfg_cols = ["workers", "cores", "m", "partitions", "cluster_config"]
+        for _, eng_grp in grouped.groupby("engine_label", dropna=False):
+            best_grp: pd.DataFrame | None = None
+            best_key: tuple[int, int, int, int] = (-1, -1, -1, -1)
+            for _, cfg_grp in eng_grp.groupby(cfg_cols, dropna=False):
+                n_datasets = int(cfg_grp["dataset_id"].nunique())
+                if n_datasets < 2:
+                    continue
+                first = cfg_grp.iloc[0]
+                score = (
+                    n_datasets,
+                    int(first["workers"]),
+                    int(first["cores"]),
+                    int(first["partitions"]),
+                )
+                if score > best_key:
+                    best_key = score
+                    best_grp = cfg_grp
+            if best_grp is not None:
+                selected_parts.append(best_grp)
+        if not selected_parts:
+            return pd.DataFrame(columns=out_cols)
+        result = pd.concat(selected_parts, ignore_index=True)
+    else:
+        # Ensure at most one point per (engine_label, dataset_id) even if a suite has repeats/variants.
+        result = (
+            grouped.sort_values(
+                ["engine_label", "dataset_id", "workers", "cores", "partitions"],
+                ascending=[True, True, False, False, False],
+            )
+            .drop_duplicates(subset=["engine_label", "dataset_id"], keep="first")
+            .reset_index(drop=True)
+        )
+
+    return result[out_cols].sort_values(
+        ["engine_label", "dataset_size_uncompressed_bytes"]
+    ).reset_index(drop=True)
 
 
 def compute_weak_scaling(
@@ -523,8 +670,16 @@ def compute_weak_scaling(
     return grouped[out_cols]
 
 
-def compute_load_balance_metrics(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute task skew ratio (max / median) for completed Spark experiments."""
+def compute_load_balance_metrics(
+    df: pd.DataFrame,
+    stages_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Compute task skew ratio (max / median) for completed Spark experiments.
+
+    When stages_df is supplied, compute skew from the dominant multi-task stage
+    (excluding FastKmer's stage-0 JIT warmup stage when other stages exist) so
+    auxiliary 1-task stages do not inflate the ratio.
+    """
     if df.empty:
         return pd.DataFrame()
 
@@ -536,6 +691,57 @@ def compute_load_balance_metrics(df: pd.DataFrame) -> pd.DataFrame:
     median_ms = spark_ok["task_duration_median_ms"].astype(float)
     max_ms = spark_ok["task_duration_max_ms"].astype(float)
     spark_ok["skew_ratio"] = np.where(median_ms > 0, max_ms / median_ms, np.nan)
+
+    if stages_df is not None and not stages_df.empty:
+        stages_by_exp = {
+            str(eid): grp for eid, grp in stages_df.groupby(stages_df["experiment_id"].astype(str))
+        }
+        updated_medians: list[float] = []
+        updated_maxes: list[float] = []
+        updated_skews: list[float] = []
+        for row in spark_ok.to_dict(orient="records"):
+            exp_stages = stages_by_exp.get(str(row["experiment_id"]))
+            chosen = None
+            if exp_stages is not None and not exp_stages.empty:
+                multi = exp_stages[
+                    (exp_stages["num_tasks"].fillna(0) > 1)
+                    & (exp_stages["task_duration_median_ms"].fillna(0) > 0)
+                ]
+                if not multi.empty:
+                    jit_val = row.get("jit_warmup_sec")
+                    has_jit = (
+                        str(row.get("engine")) == "fastkmer"
+                        and jit_val is not None
+                        and not pd.isna(jit_val)
+                        and float(jit_val) > 0
+                    )
+                    if has_jit:
+                        is_warmup = (
+                            (multi["stage_id"] == 0)
+                            & (multi["shuffle_read_bytes"].fillna(0) == 0)
+                            & (multi["shuffle_write_bytes"].fillna(0) == 0)
+                            & (multi["stage_name"].astype(str).str.startswith("count"))
+                        )
+                        non_warmup = multi[~is_warmup]
+                        if not non_warmup.empty:
+                            multi = non_warmup
+                    chosen = multi.sort_values("duration_ms", ascending=False).iloc[0]
+
+            if chosen is not None:
+                st_med = float(chosen["task_duration_median_ms"])
+                st_max = float(chosen["task_duration_max_ms"])
+                updated_medians.append(st_med)
+                updated_maxes.append(st_max)
+                updated_skews.append(st_max / st_med if st_med > 0 else float(np.nan))
+            else:
+                updated_medians.append(float(row["task_duration_median_ms"]))
+                updated_maxes.append(float(row["task_duration_max_ms"]))
+                updated_skews.append(float(row["skew_ratio"]))
+
+        spark_ok["task_duration_median_ms"] = updated_medians
+        spark_ok["task_duration_max_ms"] = updated_maxes
+        spark_ok["skew_ratio"] = updated_skews
+
     return spark_ok.sort_values(["dataset_id", "k", "workers", "engine_label"]).reset_index(
         drop=True
     )
@@ -591,14 +797,26 @@ def load_quality_reports(
     storage_root: str | Path,
     *,
     sample_ids: list[str] | None = None,
+    dataset_id: str | None = None,
 ) -> pd.DataFrame:
-    """Load processed/quality_reports/ with optional sample_id filtering."""
+    """Load processed/quality_reports/ with optional sample_id and dataset_id filtering."""
     clauses: list[str] = []
     params: list[object] = []
     if sample_ids:
         placeholders = ", ".join("?" for _ in sample_ids)
         clauses.append(f"sample_id IN ({placeholders})")
         params.extend(sample_ids)
+
+    if dataset_id is not None:
+        manifest_file = dataset_manifest_path(storage_root, dataset_id)
+        if not is_remote_uri(manifest_file) and Path(manifest_file).is_file():
+            manifest = load_dataset_manifest(manifest_file)
+            run_ids = list(manifest.get("run_ids") or [])
+            if not run_ids:
+                return _empty_df_from_schema("quality_reports")
+            placeholders = ", ".join("?" for _ in run_ids)
+            clauses.append(f"run_id IN ({placeholders})")
+            params.extend(run_ids)
 
     return _read_parquet_or_empty(
         quality_reports_dir(storage_root),
@@ -718,46 +936,46 @@ def search_kmer(
         )
         for row in comparison_df.to_dict(orient="records")
     }
-    has_full_counts = any(glob is not None for glob in sample_globs.values())
-
+    present_globs = [glob for glob in sample_globs.values() if glob is not None]
     records: list[dict] = []
-    if has_full_counts:
+    if present_globs:
         source = "sample_counts"
+        counts_by_sample: dict[str, int] = {}
         con = duckdb.connect()
         try:
-            for row in comparison_df.to_dict(orient="records"):
-                sid = str(row["sample_id"])
-                glob_path = sample_globs[sid]
-                if glob_path is not None:
-                    count_val = con.execute(
-                        "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) "
-                        "FROM read_parquet(?) WHERE kmer = ?",
-                        [glob_path, canonical],
-                    ).fetchone()[0]
-                    count = int(count_val)
-                else:
-                    count = 0
-                total_kmers = int(row.get("total_kmers") or 0)
-                rel_freq = float(count / total_kmers) if total_kmers > 0 else 0.0
-                ocean_raw = row.get("ocean")
-                ocean = (
-                    str(ocean_raw).strip()
-                    if ocean_raw is not None and not pd.isna(ocean_raw) and str(ocean_raw).strip()
-                    else "Unknown"
-                )
-                records.append(
-                    {
-                        "sample_id": sid,
-                        "ocean": ocean,
-                        "depth": row.get("depth"),
-                        "temperature": row.get("temperature"),
-                        "count": count,
-                        "total_kmers": total_kmers,
-                        "relative_frequency": rel_freq,
-                    }
-                )
+            rows = con.execute(
+                "SELECT sample_id, CAST(COALESCE(SUM(count), 0) AS BIGINT) AS cnt "
+                "FROM read_parquet(?, hive_partitioning=true) "
+                "WHERE kmer = ? "
+                "GROUP BY sample_id",
+                [present_globs, canonical],
+            ).fetchall()
+            counts_by_sample = {str(sid): int(cnt) for sid, cnt in rows}
         finally:
             con.close()
+
+        for row in comparison_df.to_dict(orient="records"):
+            sid = str(row["sample_id"])
+            count = counts_by_sample.get(sid, 0)
+            total_kmers = int(row.get("total_kmers") or 0)
+            rel_freq = float(count / total_kmers) if total_kmers > 0 else 0.0
+            ocean_raw = row.get("ocean")
+            ocean = (
+                str(ocean_raw).strip()
+                if ocean_raw is not None and not pd.isna(ocean_raw) and str(ocean_raw).strip()
+                else "Unknown"
+            )
+            records.append(
+                {
+                    "sample_id": sid,
+                    "ocean": ocean,
+                    "depth": row.get("depth"),
+                    "temperature": row.get("temperature"),
+                    "count": count,
+                    "total_kmers": total_kmers,
+                    "relative_frequency": rel_freq,
+                }
+            )
     else:
         source = "top_kmers_fallback"
         for row in comparison_df.to_dict(orient="records"):

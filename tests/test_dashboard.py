@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from dashboard.queries import (
     aggregate_experiment_metrics,
+    compute_dataset_scaling,
     compute_load_balance_metrics,
     compute_strong_scaling,
     compute_weak_scaling,
@@ -25,6 +26,7 @@ from dashboard.queries import (
     parse_read_length_histogram,
     search_kmer,
     shorten_stage_name,
+    storage_mtime_token,
 )
 from src.common.kmer_utils import reverse_complement
 from tests.fixtures.generate_fixtures import DATASET_ID, generate_all_fixtures
@@ -328,3 +330,206 @@ def test_display_engine_name_and_shorten_stage_name() -> None:
         == "first (engine.py:93)"
     )
     assert shorten_stage_name("aggregate_kmers") == "aggregate_kmers"
+
+
+def test_load_balance_per_stage_excludes_fastkmer_warmup() -> None:
+    exp_df = pd.DataFrame(
+        [
+            {
+                "experiment_id": "fk_lpt",
+                "engine": "fastkmer",
+                "partitioning_mode": "lpt",
+                "use_numba": True,
+                "dataset_id": "dev",
+                "k": 21,
+                "workers": 1,
+                "status": "OK",
+                "task_count": 21,
+                "jit_warmup_sec": 3.85,
+                "task_duration_median_ms": 318.0,
+                "task_duration_max_ms": 3043,
+            }
+        ]
+    )
+    stages_df = pd.DataFrame(
+        [
+            {
+                "experiment_id": "fk_lpt",
+                "stage_id": 0,
+                "stage_name": "count at pipeline.py:120",
+                "duration_ms": 3204,
+                "num_tasks": 4,
+                "shuffle_read_bytes": 0,
+                "shuffle_write_bytes": 0,
+                "task_duration_median_ms": 3025.0,
+                "task_duration_max_ms": 3043,
+            },
+            {
+                "experiment_id": "fk_lpt",
+                "stage_id": 4,
+                "stage_name": "parquet at NativeMethodAccessorImpl.java:0",
+                "duration_ms": 2202,
+                "num_tasks": 4,
+                "shuffle_read_bytes": 940079,
+                "shuffle_write_bytes": 0,
+                "task_duration_median_ms": 2140.0,
+                "task_duration_max_ms": 2151,
+            },
+            {
+                "experiment_id": "fk_lpt",
+                "stage_id": 5,
+                "stage_name": "parquet at NativeMethodAccessorImpl.java:0",
+                "duration_ms": 26,
+                "num_tasks": 1,
+                "shuffle_read_bytes": 0,
+                "shuffle_write_bytes": 0,
+                "task_duration_median_ms": 15.0,
+                "task_duration_max_ms": 15,
+            },
+        ]
+    )
+    lb = compute_load_balance_metrics(exp_df, stages_df)
+    assert lb.iloc[0]["task_duration_median_ms"] == pytest.approx(2140.0)
+    assert lb.iloc[0]["task_duration_max_ms"] == pytest.approx(2151.0)
+    assert lb.iloc[0]["skew_ratio"] == pytest.approx(2151.0 / 2140.0)
+
+
+def test_strong_and_dataset_scaling_avoid_contamination() -> None:
+    df = pd.DataFrame(
+        [
+            # strong_scaling suite rows for medium
+            {
+                "experiment_id": "strong_scaling_spark_sql_1",
+                "engine": "spark_sql",
+                "dataset_id": "medium",
+                "dataset_size_uncompressed_bytes": 5_000_000,
+                "k": 21,
+                "m": None,
+                "partitioning_mode": None,
+                "use_numba": None,
+                "workers": 1,
+                "cores": 4,
+                "partitions": 8,
+                "cluster_config": "spark-1w",
+                "status": "OK",
+                "execution_time_sec": 100.0,
+                "throughput_bytes_sec": 50_000.0,
+            },
+            {
+                "experiment_id": "strong_scaling_spark_sql_4",
+                "engine": "spark_sql",
+                "dataset_id": "medium",
+                "dataset_size_uncompressed_bytes": 5_000_000,
+                "k": 21,
+                "m": None,
+                "partitioning_mode": None,
+                "use_numba": None,
+                "workers": 4,
+                "cores": 16,
+                "partitions": 32,
+                "cluster_config": "spark-4w",
+                "status": "OK",
+                "execution_time_sec": 30.0,
+                "throughput_bytes_sec": 166_666.0,
+            },
+            # Extra dataset_scaling row on medium must NOT contaminate strong_scaling median
+            {
+                "experiment_id": "dataset_scaling_spark_sql_medium",
+                "engine": "spark_sql",
+                "dataset_id": "medium",
+                "dataset_size_uncompressed_bytes": 5_000_000,
+                "k": 21,
+                "m": None,
+                "partitioning_mode": None,
+                "use_numba": None,
+                "workers": 4,
+                "cores": 16,
+                "partitions": 16,
+                "cluster_config": "spark-4w",
+                "status": "OK",
+                "execution_time_sec": 50.0,
+                "throughput_bytes_sec": 100_000.0,
+            },
+            {
+                "experiment_id": "dataset_scaling_spark_sql_small",
+                "engine": "spark_sql",
+                "dataset_id": "small",
+                "dataset_size_uncompressed_bytes": 1_000_000,
+                "k": 21,
+                "m": None,
+                "partitioning_mode": None,
+                "use_numba": None,
+                "workers": 4,
+                "cores": 16,
+                "partitions": 16,
+                "cluster_config": "spark-4w",
+                "status": "OK",
+                "execution_time_sec": 10.0,
+                "throughput_bytes_sec": 100_000.0,
+            },
+        ]
+    )
+
+    dist_df, _ = compute_strong_scaling(df, dataset_id="medium", k=21)
+    w4_row = dist_df[dist_df["workers"] == 4].iloc[0]
+    assert w4_row["median_time_sec"] == pytest.approx(30.0)
+    assert w4_row["speedup"] == pytest.approx(100.0 / 30.0)
+
+    ds_df = compute_dataset_scaling(df, k=21)
+    assert len(ds_df) == 2
+    assert ds_df["dataset_id"].tolist() == ["small", "medium"]
+    assert ds_df["median_time_sec"].tolist() == pytest.approx([10.0, 50.0])
+
+
+def test_short_bar_labels_disambiguates_cores_and_m() -> None:
+    import importlib.util
+
+    page_path = REPO_ROOT / "dashboard" / "pages" / "1_performance.py"
+    spec = importlib.util.spec_from_file_location("perf_page_test", page_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    df = pd.DataFrame(
+        [
+            {"engine_label": "duckdb", "workers": 1, "cores": 4, "m": None, "partitions": 1, "cluster_config": "duckdb-scaleup"},
+            {"engine_label": "duckdb", "workers": 1, "cores": 16, "m": None, "partitions": 1, "cluster_config": "duckdb-scaleup"},
+            {"engine_label": "fastkmer (lpt)", "workers": 4, "cores": 16, "m": 7, "partitions": 16, "cluster_config": "spark-4w"},
+            {"engine_label": "fastkmer (lpt)", "workers": 4, "cores": 16, "m": 8, "partitions": 16, "cluster_config": "spark-4w"},
+        ]
+    )
+    labels = mod._short_bar_labels(df).tolist()
+    assert len(set(labels)) == 4
+    assert any("4c" in lbl for lbl in labels)
+    assert any("16c" in lbl for lbl in labels)
+    assert any("m=7" in lbl for lbl in labels)
+    assert any("m=8" in lbl for lbl in labels)
+
+
+def test_quality_reports_dataset_scoping_and_mtime_token(tmp_path: Path) -> None:
+    generate_all_fixtures(tmp_path, k=5)
+    t1 = storage_mtime_token(tmp_path)
+    assert len(t1) == 6
+    assert any(v > 0 for v in t1)
+
+    qc_scoped = load_quality_reports(tmp_path, dataset_id=DATASET_ID)
+    assert not qc_scoped.empty
+
+    # Write a manifest with a subset of runs -> quality report must filter strictly to it.
+    subset_manifest = tmp_path / "processed" / "datasets" / "subset_only.json"
+    subset_manifest.write_text(
+        '{"dataset_id":"subset_only","description":"x","run_ids":["SYN_RUN_1"],'
+        '"sequence_paths":["processed/sequences/run_id=SYN_RUN_1"],'
+        '"total_compressed_bytes":1,"total_uncompressed_bytes":1,"total_reads":1,"total_bases":1}',
+        encoding="utf-8",
+    )
+    qc_subset = load_quality_reports(tmp_path, dataset_id="subset_only")
+    assert set(qc_subset["run_id"]) == {"SYN_RUN_1"}
+
+    # Updating a Parquet file changes the cache invalidation token.
+    exp_file = tmp_path / "results" / "benchmarks" / "experiments.parquet"
+    import os
+
+    stat = exp_file.stat()
+    os.utime(exp_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert storage_mtime_token(tmp_path) != t1

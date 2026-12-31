@@ -261,3 +261,39 @@ def test_sample_comparison_helpers(tmp_path: Path) -> None:
     assert build_top_kmers_table(load_sample_comparison(empty_dir)).empty
     assert compare_top_kmers_matrix(load_sample_comparison(empty_dir)).empty
     assert summarize_by_ocean(load_sample_comparison(empty_dir)).empty
+
+
+def test_compare_top_kmers_matrix_rank_by_count_and_validation() -> None:
+    import pandas as pd
+
+    summary_df = pd.DataFrame(
+        [
+            {
+                "dataset_id": "d",
+                "k": 5,
+                "sample_id": "BIG",
+                "ocean": "Adriatic Sea",
+                "total_kmers": 10000,
+                "top_kmers_json": json.dumps([{"kmer": "CCCCC", "count": 50}]),
+            },
+            {
+                "dataset_id": "d",
+                "k": 5,
+                "sample_id": "TINY",
+                "ocean": "Unknown",
+                "total_kmers": 10,
+                "top_kmers_json": json.dumps([{"kmer": "AAAAA", "count": 3}]),
+            },
+        ]
+    )
+
+    # Relative frequency prefers TINY (30% vs 0.5%).
+    rel_top = compare_top_kmers_matrix(summary_df, top_n=1, rank_by="relative_frequency")
+    assert rel_top["kmer"].iloc[0] == "AAAAA"
+
+    # Raw count prefers BIG (50 vs 3).
+    cnt_top = compare_top_kmers_matrix(summary_df, top_n=1, rank_by="count")
+    assert cnt_top["kmer"].iloc[0] == "CCCCC"
+
+    with pytest.raises(ValueError, match="rank_by"):
+        compare_top_kmers_matrix(summary_df, top_n=1, rank_by="invalid")

@@ -1,10 +1,13 @@
-"""Genomic Analytics page (SPEC.md §19.2, offline scatter_geo map)."""
+"""Genomic Analytics page (SPEC.md §19.2, scatter_geo map)."""
 
+import math
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -19,10 +22,21 @@ from dashboard.queries import (
     parse_read_length_histogram,
     resolve_storage_root,
     search_kmer,
+    storage_mtime_token,
     summarize_by_ocean,
 )
 
 PLOT_CONFIG = {"displaylogo": False}
+METRIC_LABELS = {
+    "ocean_label": "Ocean",
+    "distinct_kmers": "Distinct K-mers",
+    "singleton_ratio": "Singleton Ratio",
+    "total_kmers": "Total K-mers",
+    "depth": "Depth (m)",
+    "temperature": "Temperature (°C)",
+}
+OCEAN_COLOR_MAP = {"Unknown": "#64748B"}
+SERIES_PALETTE = px.colors.qualitative.D3
 
 
 def _safe_page_config() -> None:
@@ -33,18 +47,22 @@ def _safe_page_config() -> None:
 
 
 @st.cache_data
-def _cached_comparison(storage_root: str) -> pd.DataFrame:
+def _cached_comparison(storage_root: str, _mtime_token: tuple[int, ...]) -> pd.DataFrame:
     return load_sample_comparison(storage_root)
 
 
 @st.cache_data
-def _cached_spectrum(storage_root: str, dataset_id: str, k: int) -> pd.DataFrame:
+def _cached_spectrum(
+    storage_root: str, dataset_id: str, k: int, _mtime_token: tuple[int, ...]
+) -> pd.DataFrame:
     return load_kmer_spectrum(storage_root, dataset_id=dataset_id, k=k)
 
 
 @st.cache_data
-def _cached_quality(storage_root: str) -> pd.DataFrame:
-    return load_quality_reports(storage_root)
+def _cached_quality(
+    storage_root: str, dataset_id: str, _mtime_token: tuple[int, ...]
+) -> pd.DataFrame:
+    return load_quality_reports(storage_root, dataset_id=dataset_id)
 
 
 def _clean_ocean(value: object) -> str:
@@ -70,7 +88,13 @@ def _render_overview_tab(filtered_df: pd.DataFrame) -> None:
 
     c_left, c_right = st.columns(2)
     with c_left:
-        st.subheader("Total vs Distinct K-mers")
+        pos_totals = summary_view.loc[summary_view["total_kmers"] > 0, "total_kmers"]
+        skewed_scale = len(pos_totals) >= 2 and (pos_totals.max() / pos_totals.min()) > 20
+        cnt_head, cnt_ctrl = st.columns([2.2, 0.8], vertical_alignment="center")
+        with cnt_head:
+            st.subheader("Total vs Distinct K-mers")
+        with cnt_ctrl:
+            counts_log_y = st.checkbox("Log Y", value=bool(skewed_scale), key="counts_log_y")
         counts_long = summary_view.melt(
             id_vars=["sample_id"],
             value_vars=["total_kmers", "distinct_kmers"],
@@ -87,11 +111,13 @@ def _render_overview_tab(filtered_df: pd.DataFrame) -> None:
             color="Metric",
             color_discrete_map={"Total": "#2563EB", "Distinct": "#0F766E"},
             barmode="group",
+            log_y=counts_log_y,
             labels={"sample_id": "", "value": "K-mers"},
             height=340,
         )
         fig_counts.update_layout(
             legend={"title": None, "orientation": "h", "y": 1.13},
+            xaxis={"tickangle": -25 if len(summary_view) > 6 else 0, "automargin": True},
             margin={"t": 35, "b": 35, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_counts, config=PLOT_CONFIG)
@@ -104,6 +130,7 @@ def _render_overview_tab(filtered_df: pd.DataFrame) -> None:
             x="sample_id",
             y="singleton_pct",
             color="ocean",
+            color_discrete_map=OCEAN_COLOR_MAP,
             text="sing_text",
             labels={"sample_id": "", "singleton_pct": "% of distinct k-mers", "ocean": "Ocean"},
             height=340,
@@ -111,6 +138,8 @@ def _render_overview_tab(filtered_df: pd.DataFrame) -> None:
         fig_sing.update_traces(textposition="outside", cliponaxis=False)
         fig_sing.update_layout(
             legend={"title": None, "orientation": "h", "y": 1.13},
+            xaxis={"tickangle": -25 if len(summary_view) > 6 else 0, "automargin": True},
+            yaxis={"range": [0, 108]},
             margin={"t": 35, "b": 35, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_sing, config=PLOT_CONFIG)
@@ -132,8 +161,8 @@ def _render_overview_tab(filtered_df: pd.DataFrame) -> None:
         column_config={
             "sample_id": st.column_config.TextColumn("Sample"),
             "ocean": st.column_config.TextColumn("Ocean"),
-            "total_kmers": st.column_config.NumberColumn("Total K-mers", format="%d"),
-            "distinct_kmers": st.column_config.NumberColumn("Distinct K-mers", format="%d"),
+            "total_kmers": st.column_config.NumberColumn("Total K-mers", format="localized"),
+            "distinct_kmers": st.column_config.NumberColumn("Distinct K-mers", format="localized"),
             "singleton_pct": st.column_config.NumberColumn("Singletons (%)", format="%.1f"),
             "depth": st.column_config.NumberColumn("Depth (m)", format="%.1f"),
             "temperature": st.column_config.NumberColumn("Temp (°C)", format="%.1f"),
@@ -159,41 +188,46 @@ def _render_top_kmers_tab(
             horizontal=True,
         )
 
-    matrix_df = compare_top_kmers_matrix(filtered_df, top_n=top_n)
+    rank_by = "count" if freq_mode == "Raw Count" else "relative_frequency"
+    matrix_df = compare_top_kmers_matrix(filtered_df, top_n=top_n, rank_by=rank_by)
     if matrix_df.empty:
         st.info("No top k-mers available for the selected samples.")
     else:
         matrix_view = matrix_df.copy()
         matrix_view["relative_frequency_pct"] = matrix_view["relative_frequency"] * 100.0
+        ranked_kmers = list(dict.fromkeys(matrix_view["kmer"].astype(str)))
+        plot_matrix = matrix_view[matrix_view["count"] > 0].copy()
         y_col = "relative_frequency_pct" if freq_mode == "Relative Frequency (%)" else "count"
         x_label = "Relative Frequency (%)" if freq_mode == "Relative Frequency (%)" else "Count"
         fig_top = px.bar(
-            matrix_view,
+            plot_matrix,
             x=y_col,
             y="kmer",
             color="sample_id",
+            color_discrete_sequence=SERIES_PALETTE,
             orientation="h",
-            barmode="group",
+            barmode="stack",
+            category_orders={"kmer": ranked_kmers},
             hover_data=["ocean", "count", "relative_frequency_pct"],
             labels={"kmer": "", y_col: x_label, "sample_id": "Sample"},
             height=max(320, top_n * 44),
         )
         fig_top.update_layout(
-            yaxis={"autorange": "reversed"},
-            legend={"title": None, "orientation": "h", "y": 1.08},
-            margin={"t": 35, "b": 30, "l": 10, "r": 10},
+            yaxis={"tickfont": {"family": "monospace"}},
+            legend={"title": None, "orientation": "h", "y": 1.12},
+            margin={"t": 38, "b": 30, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_top, config=PLOT_CONFIG)
 
         with st.expander("View top k-mers table"):
             st.dataframe(
-                matrix_view[["kmer", "sample_id", "ocean", "count", "relative_frequency_pct"]],
+                plot_matrix[["kmer", "sample_id", "ocean", "count", "relative_frequency_pct"]],
                 hide_index=True,
                 column_config={
                     "kmer": st.column_config.TextColumn(f"Canonical {k}-mer"),
                     "sample_id": st.column_config.TextColumn("Sample"),
                     "ocean": st.column_config.TextColumn("Ocean"),
-                    "count": st.column_config.NumberColumn("Count", format="%d"),
+                    "count": st.column_config.NumberColumn("Count", format="localized"),
                     "relative_frequency_pct": st.column_config.NumberColumn(
                         "Rel. Freq (%)", format="%.4f"
                     ),
@@ -209,13 +243,14 @@ def _render_top_kmers_tab(
             placeholder=f"e.g. paste a {k}-mer from the chart above",
         )
     if query_kmer.strip():
-        res = search_kmer(
-            storage_root,
-            query_kmer,
-            dataset_id=dataset_id,
-            k=k,
-            sample_ids=sample_ids,
-        )
+        with st.spinner("Searching k-mer..."):
+            res = search_kmer(
+                storage_root,
+                query_kmer,
+                dataset_id=dataset_id,
+                k=k,
+                sample_ids=sample_ids,
+            )
         if not res["valid"]:
             st.warning(res["error"])
         else:
@@ -223,6 +258,8 @@ def _render_top_kmers_tab(
                 st.caption(
                     f"Canonicalized `{res['input_kmer']}` → `{res['canonical_kmer']}`."
                 )
+            else:
+                st.caption(f"Canonical {k}-mer: `{res['canonical_kmer']}`.")
             if res["source"] == "top_kmers_fallback":
                 st.info(
                     "Full per-sample count tables are absent; searching stored top-N k-mers "
@@ -235,20 +272,29 @@ def _render_top_kmers_tab(
             else:
                 res_df = res["results"].copy()
                 res_df["relative_frequency_pct"] = res_df["relative_frequency"] * 100.0
+                res_df["freq_text"] = [f"{v:.4f}%" if v > 0 else "0%" for v in res_df["relative_frequency_pct"]]
+                max_freq = float(res_df["relative_frequency_pct"].max() or 0.0)
                 fig_search = px.bar(
                     res_df,
                     x="sample_id",
                     y="relative_frequency_pct",
                     color="ocean",
+                    color_discrete_map=OCEAN_COLOR_MAP,
+                    text="freq_text",
                     hover_data=["count", "total_kmers"],
                     labels={
                         "sample_id": "",
                         "relative_frequency_pct": "Relative Frequency (%)",
                         "ocean": "Ocean",
                     },
-                    height=280,
+                    height=290,
                 )
-                fig_search.update_layout(margin={"t": 20, "b": 30, "l": 10, "r": 10})
+                fig_search.update_traces(textposition="outside", cliponaxis=False)
+                fig_search.update_layout(
+                    legend={"title": None, "orientation": "h", "y": 1.15},
+                    yaxis={"rangemode": "tozero", "range": [0, max_freq * 1.2]} if max_freq > 0 else {},
+                    margin={"t": 35, "b": 30, "l": 10, "r": 10},
+                )
                 st.plotly_chart(fig_search, config=PLOT_CONFIG)
                 st.dataframe(
                     res_df[["sample_id", "ocean", "count", "total_kmers", "relative_frequency_pct"]],
@@ -256,8 +302,8 @@ def _render_top_kmers_tab(
                     column_config={
                         "sample_id": st.column_config.TextColumn("Sample"),
                         "ocean": st.column_config.TextColumn("Ocean"),
-                        "count": st.column_config.NumberColumn("Count", format="%d"),
-                        "total_kmers": st.column_config.NumberColumn("Total K-mers", format="%d"),
+                        "count": st.column_config.NumberColumn("Count", format="localized"),
+                        "total_kmers": st.column_config.NumberColumn("Total K-mers", format="localized"),
                         "relative_frequency_pct": st.column_config.NumberColumn(
                             "Rel. Freq (%)", format="%.4f"
                         ),
@@ -273,28 +319,40 @@ def _render_spectrum_and_quality_tab(
     if spec_sub.empty:
         st.info("No k-mer spectrum entries available for the selected samples.")
     else:
-        c1, c2, _ = st.columns([0.8, 0.8, 3.4])
+        c1, c2, _ = st.columns([0.15, 0.15, 0.70])
         with c1:
             log_x = st.checkbox("Log X", value=True)
         with c2:
             log_y = st.checkbox("Log Y", value=True)
-        fig_spec = px.line(
-            spec_sub,
-            x="frequency",
-            y="num_distinct_kmers",
-            color="sample_id",
-            markers=True,
-            log_x=log_x,
-            log_y=log_y,
-            labels={
-                "frequency": "Occurrences",
-                "num_distinct_kmers": "Distinct K-mers",
-                "sample_id": "Sample",
-            },
-            height=340,
-        )
+        fig_spec = go.Figure()
+        for idx, (sid, grp) in enumerate(spec_sub.groupby("sample_id")):
+            grp_sorted = grp.sort_values("frequency")
+            color = SERIES_PALETTE[idx % len(SERIES_PALETTE)]
+            mode = "lines+markers" if len(grp_sorted) <= 15 else "lines"
+            fig_spec.add_trace(
+                go.Scatter(
+                    x=grp_sorted["frequency"],
+                    y=grp_sorted["num_distinct_kmers"],
+                    mode=mode,
+                    name=str(sid),
+                    line={"color": color, "width": 2},
+                    marker={"color": color, "size": 7},
+                )
+            )
+        xaxis_cfg: dict = {"title": "Occurrences"}
+        if log_x:
+            max_freq = float(spec_sub["frequency"].max() or 1.0)
+            xaxis_cfg.update(
+                {"type": "log", "range": [0, max(0.4, math.log10(max_freq) + 0.1)], "dtick": 1}
+            )
+        yaxis_cfg: dict = {"title": "Distinct K-mers"}
+        if log_y:
+            yaxis_cfg["type"] = "log"
         fig_spec.update_layout(
+            xaxis=xaxis_cfg,
+            yaxis=yaxis_cfg,
             legend={"title": None, "orientation": "h", "y": 1.13},
+            height=340,
             margin={"t": 35, "b": 30, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_spec, config=PLOT_CONFIG)
@@ -309,7 +367,13 @@ def _render_spectrum_and_quality_tab(
     valid_total = int(qc_sub["valid_reads"].sum())
     invalid_total = int(qc_sub["invalid_reads"].sum())
     ambiguous_total = int(qc_sub["ambiguous_bases"].sum())
-    if valid_total > 0:
+    bases_total = int(qc_sub["total_bases"].sum()) if "total_bases" in qc_sub.columns else 0
+    if bases_total > 0:
+        weighted_phred = float(
+            (qc_sub["mean_phred_score"] * qc_sub["total_bases"]).sum() / bases_total
+        )
+        phred_label = f"{weighted_phred:.1f}"
+    elif valid_total > 0:
         weighted_phred = float(
             (qc_sub["mean_phred_score"] * qc_sub["valid_reads"]).sum() / valid_total
         )
@@ -325,12 +389,20 @@ def _render_spectrum_and_quality_tab(
 
     hist_df = parse_read_length_histogram(qc_sub)
     if not hist_df.empty:
+        st.caption("Read Length Distribution (% of reads per sample)")
+        hist_plot = hist_df.copy()
+        if hist_plot["read_length"].nunique() > 40:
+            hist_plot["read_length"] = (hist_plot["read_length"] // 5) * 5
+            hist_plot = hist_plot.groupby(["sample_id", "read_length"], as_index=False)["read_count"].sum()
+        totals = hist_plot.groupby("sample_id")["read_count"].transform("sum")
+        hist_plot["read_pct"] = (hist_plot["read_count"] / totals * 100.0).where(totals > 0, 0.0)
         fig_len = px.line(
-            hist_df,
+            hist_plot,
             x="read_length",
-            y="read_count",
+            y="read_pct",
             color="sample_id",
-            labels={"read_length": "Read Length (bp)", "read_count": "Reads", "sample_id": "Sample"},
+            color_discrete_sequence=SERIES_PALETTE,
+            labels={"read_length": "Read Length (bp)", "read_pct": "Reads (%)", "sample_id": "Sample"},
             height=300,
         )
         fig_len.update_layout(
@@ -356,9 +428,9 @@ def _render_spectrum_and_quality_tab(
             column_config={
                 "run_id": st.column_config.TextColumn("Run"),
                 "sample_id": st.column_config.TextColumn("Sample"),
-                "valid_reads": st.column_config.NumberColumn("Valid Reads", format="%d"),
-                "invalid_reads": st.column_config.NumberColumn("Invalid Reads", format="%d"),
-                "ambiguous_bases": st.column_config.NumberColumn("Ambiguous Bases", format="%d"),
+                "valid_reads": st.column_config.NumberColumn("Valid Reads", format="localized"),
+                "invalid_reads": st.column_config.NumberColumn("Invalid Reads", format="localized"),
+                "ambiguous_bases": st.column_config.NumberColumn("Ambiguous Bases", format="localized"),
                 "mean_read_length": st.column_config.NumberColumn("Mean Length (bp)", format="%.1f"),
                 "mean_phred_score": st.column_config.NumberColumn("Mean Phred", format="%.1f"),
             },
@@ -366,19 +438,14 @@ def _render_spectrum_and_quality_tab(
 
 
 def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
-    map_head, map_ctrl = st.columns([2, 1])
+    map_head, map_ctrl = st.columns([2, 1], vertical_alignment="center")
     with map_head:
-        st.subheader("Sample Locations (Offline Map)")
+        st.subheader("Sample Locations")
     with map_ctrl:
         map_metric = st.selectbox(
             "Color by",
             ["ocean_label", "distinct_kmers", "singleton_ratio", "total_kmers"],
-            format_func=lambda c: {
-                "ocean_label": "Ocean Region",
-                "distinct_kmers": "Distinct K-mers",
-                "singleton_ratio": "Singleton Ratio",
-                "total_kmers": "Total K-mers",
-            }[c],
+            format_func=lambda c: METRIC_LABELS[c],
         )
 
     map_df = filtered_df.dropna(subset=["latitude", "longitude"]).copy()
@@ -386,7 +453,7 @@ def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
         st.info("No coordinates available for the selected samples.")
     else:
         if map_df["total_kmers"].max() > 0:
-            map_df["marker_size"] = map_df["total_kmers"].clip(lower=1)
+            map_df["marker_size"] = np.log10(map_df["total_kmers"].clip(lower=1) + 1.0) + 1.0
             size_col = "marker_size"
         else:
             size_col = None
@@ -397,10 +464,24 @@ def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
             lon="longitude",
             color=map_metric,
             size=size_col,
+            size_max=18,
+            color_discrete_map=OCEAN_COLOR_MAP if map_metric == "ocean_label" else None,
+            color_continuous_scale="Viridis" if map_metric != "ocean_label" else None,
             hover_name="sample_id",
-            hover_data=["ocean_label", "depth", "temperature", "total_kmers", "distinct_kmers"],
+            hover_data={
+                "marker_size": False,
+                "ocean_label": True,
+                "depth": True,
+                "temperature": True,
+                "total_kmers": True,
+                "distinct_kmers": True,
+            },
+            labels=METRIC_LABELS,
             projection="natural earth",
             height=380,
+        )
+        fig_map.update_traces(
+            marker={"line": {"width": 1.2, "color": "#0F172A"}, "opacity": 0.85}
         )
         fig_map.update_geos(
             showcountries=True,
@@ -432,26 +513,22 @@ def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
         column_config={
             "ocean": st.column_config.TextColumn("Ocean"),
             "num_samples": st.column_config.NumberColumn("Samples", format="%d"),
-            "total_kmers_sum": st.column_config.NumberColumn("Total K-mers", format="%d"),
-            "mean_distinct_kmers": st.column_config.NumberColumn("Mean Distinct", format="%.0f"),
+            "total_kmers_sum": st.column_config.NumberColumn("Total K-mers", format="localized"),
+            "mean_distinct_kmers": st.column_config.NumberColumn("Mean Distinct", format="localized"),
             "mean_singleton_pct": st.column_config.NumberColumn("Mean Singletons (%)", format="%.1f"),
             "mean_depth": st.column_config.NumberColumn("Mean Depth (m)", format="%.1f"),
             "mean_temperature": st.column_config.NumberColumn("Mean Temp (°C)", format="%.1f"),
         },
     )
 
-    env_head, env_ctrl = st.columns([2, 1])
+    env_head, env_ctrl = st.columns([2, 1], vertical_alignment="center")
     with env_head:
         st.subheader("Depth & Temperature")
     with env_ctrl:
         y_metric = st.selectbox(
             "Y metric",
             ["distinct_kmers", "singleton_ratio", "total_kmers"],
-            format_func=lambda c: {
-                "distinct_kmers": "Distinct K-mers",
-                "singleton_ratio": "Singleton Ratio",
-                "total_kmers": "Total K-mers",
-            }[c],
+            format_func=lambda c: METRIC_LABELS[c],
         )
 
     col_d, col_t = st.columns(2)
@@ -466,13 +543,17 @@ def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
                 x="depth",
                 y=y_metric,
                 color="ocean_label",
+                color_discrete_map=OCEAN_COLOR_MAP,
                 hover_name="sample_id",
-                labels={"depth": "Depth (m)", "ocean_label": "Ocean"},
-                height=300,
+                labels=METRIC_LABELS,
+                height=310,
+            )
+            fig_depth.update_traces(
+                marker={"size": 10, "line": {"width": 1, "color": "#0F172A"}, "opacity": 0.85}
             )
             fig_depth.update_layout(
-                legend={"title": None, "orientation": "h", "y": 1.15},
-                margin={"t": 30, "b": 30, "l": 10, "r": 10},
+                legend={"title": None, "orientation": "h", "y": -0.28, "x": 0.5, "xanchor": "center"},
+                margin={"t": 15, "b": 65, "l": 10, "r": 10},
             )
             st.plotly_chart(fig_depth, config=PLOT_CONFIG)
         if missing_depth:
@@ -489,13 +570,17 @@ def _render_environmental_tab(filtered_df: pd.DataFrame) -> None:
                 x="temperature",
                 y=y_metric,
                 color="ocean_label",
+                color_discrete_map=OCEAN_COLOR_MAP,
                 hover_name="sample_id",
-                labels={"temperature": "Temperature (°C)", "ocean_label": "Ocean"},
-                height=300,
+                labels=METRIC_LABELS,
+                height=310,
+            )
+            fig_temp.update_traces(
+                marker={"size": 10, "line": {"width": 1, "color": "#0F172A"}, "opacity": 0.85}
             )
             fig_temp.update_layout(
-                legend={"title": None, "orientation": "h", "y": 1.15},
-                margin={"t": 30, "b": 30, "l": 10, "r": 10},
+                legend={"title": None, "orientation": "h", "y": -0.28, "x": 0.5, "xanchor": "center"},
+                margin={"t": 15, "b": 65, "l": 10, "r": 10},
             )
             st.plotly_chart(fig_temp, config=PLOT_CONFIG)
         if missing_temp:
@@ -507,7 +592,8 @@ def main() -> None:
     st.title("Genomic Analytics")
 
     storage_root = resolve_storage_root()
-    comp_df = _cached_comparison(storage_root)
+    mtime_token = storage_mtime_token(storage_root)
+    comp_df = _cached_comparison(storage_root, mtime_token)
     if comp_df.empty:
         st.info(
             "No genomic statistics found in `results/genomic_statistics/sample_summary.parquet`. "
@@ -562,8 +648,8 @@ def main() -> None:
     st.caption(f"Dataset: `{sel_dataset}` · k = `{sel_k}`")
 
     active_sample_ids = sorted(filtered_df["sample_id"].astype(str).unique().tolist())
-    spectrum_df = _cached_spectrum(storage_root, sel_dataset, sel_k)
-    quality_df = _cached_quality(storage_root)
+    spectrum_df = _cached_spectrum(storage_root, sel_dataset, sel_k, mtime_token)
+    quality_df = _cached_quality(storage_root, sel_dataset, mtime_token)
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Samples", len(filtered_df), border=True)

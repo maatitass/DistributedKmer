@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from dashboard.queries import (
     aggregate_experiment_metrics,
+    compute_dataset_scaling,
     compute_load_balance_metrics,
     compute_strong_scaling,
     compute_weak_scaling,
@@ -26,6 +27,7 @@ from dashboard.queries import (
     load_stages,
     resolve_storage_root,
     shorten_stage_name,
+    storage_mtime_token,
 )
 
 ENGINE_COLORS = {
@@ -55,31 +57,79 @@ def _safe_page_config() -> None:
 
 
 @st.cache_data
-def _cached_experiments(storage_root: str) -> pd.DataFrame:
+def _cached_experiments(storage_root: str, _mtime_token: tuple[int, ...]) -> pd.DataFrame:
     return load_experiments(storage_root)
 
 
 @st.cache_data
-def _cached_stages(storage_root: str) -> pd.DataFrame:
+def _cached_stages(storage_root: str, _mtime_token: tuple[int, ...]) -> pd.DataFrame:
     return load_stages(storage_root)
 
 
 def _short_bar_labels(df: pd.DataFrame) -> pd.Series:
-    """Build concise chart labels, adding (w) or (p) only when they actually vary."""
+    """Build concise chart labels, adding only parameters that actually vary."""
     base = df["engine_label"].map(display_engine_name)
-    labels: list[str] = []
     varying_workers = df.groupby("engine_label", dropna=False)["workers"].nunique().to_dict()
-    varying_parts = (
-        df.groupby(["engine_label", "workers"], dropna=False)["partitions"].nunique().to_dict()
+    varying_cores = (
+        df.groupby(["engine_label", "workers"], dropna=False)["cores"].nunique().to_dict()
     )
+    varying_m = (
+        df.groupby("engine_label", dropna=False)["m"].nunique(dropna=True).to_dict()
+    )
+    varying_parts = (
+        df.groupby(["engine_label", "workers", "m"], dropna=False)["partitions"]
+        .nunique()
+        .to_dict()
+    )
+
+    labels: list[str] = []
     for row, name in zip(df.to_dict(orient="records"), base.tolist()):
+        eng_label = row["engine_label"]
         parts = [name]
-        if varying_workers.get(row["engine_label"], 1) > 1:
+        if varying_workers.get(eng_label, 1) > 1:
             parts.append(f"{int(row['workers'])}w")
-        if varying_parts.get((row["engine_label"], row["workers"]), 1) > 1:
+        if varying_cores.get((eng_label, row["workers"]), 1) > 1:
+            parts.append(f"{int(row['cores'])}c")
+        m_val = row.get("m")
+        if varying_m.get(eng_label, 0) > 1 and m_val is not None and not pd.isna(m_val):
+            parts.append(f"m={int(m_val)}")
+        if varying_parts.get((eng_label, row["workers"], m_val), 1) > 1:
             parts.append(f"p={int(row['partitions'])}")
         labels.append(" · ".join(parts))
+
+    # Disambiguate any remaining collisions (e.g. different cluster configs) so bars never stack.
+    counts = pd.Series(labels).value_counts()
+    if (counts > 1).any():
+        deduped: list[str] = []
+        for label, row in zip(labels, df.to_dict(orient="records")):
+            if counts[label] > 1:
+                cfg = str(row.get("cluster_config") or "").strip()
+                if cfg:
+                    label = f"{label} ({cfg})"
+            deduped.append(label)
+        labels = deduped
     return pd.Series(labels, index=df.index)
+
+
+def _adaptive_tick_angle(labels: pd.Series) -> int:
+    n = len(labels)
+    max_len = int(labels.astype(str).str.len().max()) if n > 0 else 0
+    if n > 8:
+        return -35
+    if n >= 4 or max_len > 12:
+        return -20
+    return 0
+
+
+def _format_ms_text(series: pd.Series) -> list[str]:
+    out: list[str] = []
+    for v in series:
+        val = float(v)
+        if val >= 1000.0:
+            out.append(f"{val / 1000.0:.1f}k")
+        else:
+            out.append(f"{int(np.floor(val + 0.5))}")
+    return out
 
 
 def _format_throughput_text(series: pd.Series, metric_mode: str) -> list[str]:
@@ -112,6 +162,8 @@ def _render_overview_tab(agg_df: pd.DataFrame) -> None:
     has_dispersion = bool((plot_df["max_time_sec"] > plot_df["min_time_sec"]).any())
     err_plus = (plot_df["max_time_sec"] - plot_df["median_time_sec"]).clip(lower=0.0)
     err_minus = (plot_df["median_time_sec"] - plot_df["min_time_sec"]).clip(lower=0.0)
+    tick_angle = _adaptive_tick_angle(plot_df["bar_label"])
+    max_time = float((plot_df["max_time_sec"] if has_dispersion else plot_df["median_time_sec"]).max() or 0.0)
 
     col_time, col_tp = st.columns(2)
     with col_time:
@@ -131,13 +183,14 @@ def _render_overview_tab(agg_df: pd.DataFrame) -> None:
         fig_time.update_traces(textposition="outside", cliponaxis=False)
         fig_time.update_layout(
             showlegend=False,
-            xaxis_tickangle=0,
-            margin={"t": 20, "b": 40, "l": 10, "r": 10},
+            xaxis={"tickangle": tick_angle, "automargin": True},
+            yaxis={"rangemode": "tozero", "range": [0, max_time * 1.16]} if max_time > 0 else {},
+            margin={"t": 28, "b": 40, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_time, config=PLOT_CONFIG)
 
     with col_tp:
-        tp_head, tp_toggle = st.columns([1.2, 1.5])
+        tp_head, tp_toggle = st.columns([1.1, 1.6], vertical_alignment="center")
         with tp_head:
             st.subheader("Throughput")
         with tp_toggle:
@@ -157,6 +210,7 @@ def _render_overview_tab(agg_df: pd.DataFrame) -> None:
             plot_df["tp_val"] = plot_df["median_throughput_kmers_sec"]
             y_label = "K-mers/s (higher is better)"
         plot_df["tp_text"] = _format_throughput_text(plot_df["tp_val"], metric_mode)
+        max_tp = float(plot_df["tp_val"].max() or 0.0)
 
         fig_tp = px.bar(
             plot_df,
@@ -171,8 +225,9 @@ def _render_overview_tab(agg_df: pd.DataFrame) -> None:
         fig_tp.update_traces(textposition="outside", cliponaxis=False)
         fig_tp.update_layout(
             showlegend=False,
-            xaxis_tickangle=0,
-            margin={"t": 20, "b": 40, "l": 10, "r": 10},
+            xaxis={"tickangle": tick_angle, "automargin": True},
+            yaxis={"rangemode": "tozero", "range": [0, max_tp * 1.16]} if max_tp > 0 else {},
+            margin={"t": 28, "b": 40, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_tp, config=PLOT_CONFIG)
 
@@ -197,7 +252,11 @@ def _render_overview_tab(agg_df: pd.DataFrame) -> None:
             "median_time_sec": st.column_config.NumberColumn("Time (s)", format="%.2f"),
             "throughput_mb_s": st.column_config.NumberColumn("Throughput (MB/s)", format="%.2f"),
             "shuffle_write_mb": st.column_config.NumberColumn("Shuffle Write (MB)", format="%.2f"),
-            "median_peak_driver_rss_mb": st.column_config.NumberColumn("Peak RAM (MB)", format="%.0f"),
+            "median_peak_driver_rss_mb": st.column_config.NumberColumn(
+                "Peak Driver RAM (MB)",
+                format="%d",
+                help="Peak RSS of driver process tree (driver-only on remote cluster).",
+            ),
             "repetitions": st.column_config.NumberColumn("Reps", format="%d"),
         },
     )
@@ -271,19 +330,22 @@ def _render_scaling_tab(
     selected_k: int,
     dataset_df: pd.DataFrame,
     cross_dataset_df: pd.DataFrame,
+    sel_workers: list[int] | None,
 ) -> None:
     st.subheader("Dataset Scaling")
-    cross_agg = aggregate_experiment_metrics(cross_dataset_df)
-    if cross_agg.empty or cross_agg["dataset_id"].nunique() < 2:
+    ds_plot = compute_dataset_scaling(
+        cross_dataset_df, k=selected_k, workers=sel_workers
+    )
+    if ds_plot.empty or ds_plot["dataset_id"].nunique() < 2:
         st.caption(
             f"Only one dataset found for k={selected_k}. Add more datasets (e.g. small, medium, large) "
             "to view time vs size curves."
         )
     else:
-        ds_plot = cross_agg.copy()
+        ds_plot = ds_plot.copy()
         ds_plot["display_engine"] = ds_plot["engine_label"].map(display_engine_name)
         ds_plot["size_mb"] = ds_plot["dataset_size_uncompressed_bytes"] / 1e6
-        ds_plot = ds_plot.sort_values("size_mb")
+        ds_plot = ds_plot.sort_values(["display_engine", "size_mb"])
         fig_ds = px.line(
             ds_plot,
             x="size_mb",
@@ -291,7 +353,7 @@ def _render_scaling_tab(
             color="display_engine",
             color_discrete_map=ENGINE_COLORS,
             markers=True,
-            hover_data=["dataset_id", "workers"],
+            hover_data=["dataset_id", "workers", "cores"],
             labels={
                 "size_mb": "Uncompressed Size (MB)",
                 "median_time_sec": "Time (s)",
@@ -307,15 +369,17 @@ def _render_scaling_tab(
 
     st.divider()
     st.subheader(f"Strong Scaling — {selected_dataset} (k={selected_k})")
+    if sel_workers:
+        st.info("Clear the Workers filter to view strong scaling curves.")
     dist_df, duck_df = compute_strong_scaling(
         dataset_df, dataset_id=selected_dataset, k=selected_k
     )
-    if dist_df.empty or dist_df["workers"].nunique() < 2:
+    if not sel_workers and (dist_df.empty or dist_df["workers"].nunique() < 2):
         st.info(
             "Strong scaling curves need at least two worker counts for the selected dataset "
             "(e.g. 1, 2, 3, 4 workers on Azure)."
         )
-    else:
+    elif not sel_workers:
         dist_plot = dist_df.copy()
         dist_plot["display_engine"] = dist_plot["engine_label"].map(display_engine_name)
         c1, c2, c3 = st.columns(3)
@@ -417,10 +481,31 @@ def _render_scaling_tab(
             },
         )
 
+    if not dist_df.empty:
+        with st.expander("Show Spark scaling data table"):
+            st_view = dist_df.copy()
+            st_view["display_engine"] = st_view["engine_label"].map(display_engine_name)
+            st_view["throughput_mb_s"] = st_view["median_throughput_bytes_sec"] / 1e6
+            st_view = st_view.sort_values(["workers", "median_time_sec"])
+            st.dataframe(
+                st_view[
+                    ["display_engine", "workers", "median_time_sec", "throughput_mb_s", "speedup", "efficiency"]
+                ],
+                hide_index=True,
+                column_config={
+                    "display_engine": st.column_config.TextColumn("Engine"),
+                    "workers": st.column_config.NumberColumn("Workers", format="%d"),
+                    "median_time_sec": st.column_config.NumberColumn("Time (s)", format="%.2f"),
+                    "throughput_mb_s": st.column_config.NumberColumn("Throughput (MB/s)", format="%.2f"),
+                    "speedup": st.column_config.NumberColumn("Speedup", format="%.2f"),
+                    "efficiency": st.column_config.NumberColumn("Efficiency", format="%.2f"),
+                },
+            )
+
+    st.divider()
+    st.subheader("Weak Scaling")
     weak_df = compute_weak_scaling(cross_dataset_df, k=selected_k)
     if not weak_df.empty:
-        st.divider()
-        st.subheader("Weak Scaling")
         weak_view = weak_df.copy()
         weak_view["display_engine"] = weak_view["engine_label"].map(display_engine_name)
         weak_view["size_mb"] = weak_view["dataset_size_uncompressed_bytes"] / 1e6
@@ -438,27 +523,7 @@ def _render_scaling_tab(
         fig_w.update_layout(legend={"title": None}, margin={"t": 20, "b": 30})
         st.plotly_chart(fig_w, config=PLOT_CONFIG)
     else:
-        st.caption("Weak scaling: no multi-worker growing-dataset series recorded yet.")
-
-    if not dist_df.empty:
-        with st.expander("Show Spark scaling data table"):
-            st_view = dist_df.copy()
-            st_view["display_engine"] = st_view["engine_label"].map(display_engine_name)
-            st_view["throughput_mb_s"] = st_view["median_throughput_bytes_sec"] / 1e6
-            st.dataframe(
-                st_view[
-                    ["display_engine", "workers", "median_time_sec", "throughput_mb_s", "speedup", "efficiency"]
-                ],
-                hide_index=True,
-                column_config={
-                    "display_engine": st.column_config.TextColumn("Engine"),
-                    "workers": st.column_config.NumberColumn("Workers", format="%d"),
-                    "median_time_sec": st.column_config.NumberColumn("Time (s)", format="%.2f"),
-                    "throughput_mb_s": st.column_config.NumberColumn("Throughput (MB/s)", format="%.2f"),
-                    "speedup": st.column_config.NumberColumn("Speedup", format="%.2f"),
-                    "efficiency": st.column_config.NumberColumn("Efficiency", format="%.2f"),
-                },
-            )
+        st.caption("No multi-worker growing-dataset series recorded yet.")
 
 
 def _render_shuffle_tab(
@@ -471,6 +536,7 @@ def _render_shuffle_tab(
 
     spark_agg["bar_label"] = _short_bar_labels(spark_agg)
     spark_agg = spark_agg.sort_values("median_shuffle_write_bytes", ascending=False).reset_index(drop=True)
+    tick_angle = _adaptive_tick_angle(spark_agg["bar_label"])
 
     col_left, col_right = st.columns(2)
     with col_left:
@@ -490,6 +556,7 @@ def _render_shuffle_tab(
         shuf_long["mb"] = shuf_long["bytes"] / 1e6
         shuf_long["Metric"] = shuf_long["Metric"].map(label_map)
         shuf_long["mb_text"] = [f"{v:.1f}" for v in shuf_long["mb"]]
+        max_mb = float(shuf_long["mb"].max() or 0.0)
         fig_shuf = px.bar(
             shuf_long,
             x="bar_label",
@@ -503,8 +570,10 @@ def _render_shuffle_tab(
         )
         fig_shuf.update_traces(textposition="outside", cliponaxis=False)
         fig_shuf.update_layout(
-            legend={"title": None, "orientation": "h", "y": 1.13},
-            margin={"t": 35, "b": 35, "l": 10, "r": 10},
+            legend={"title": None, "orientation": "h", "y": 1.15},
+            xaxis={"tickangle": tick_angle, "automargin": True},
+            yaxis={"rangemode": "tozero", "range": [0, max_mb * 1.18]} if max_mb > 0 else {},
+            margin={"t": 38, "b": 35, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_shuf, config=PLOT_CONFIG)
 
@@ -534,7 +603,8 @@ def _render_shuffle_tab(
                 "median_task_max_ms": "Max",
             }
         )
-        task_long["ms_text"] = [f"{v:.0f}" for v in task_long["ms"]]
+        task_long["ms_text"] = _format_ms_text(task_long["ms"])
+        max_ms = float(task_long["ms"].max() or 0.0)
         fig_task = px.bar(
             task_long,
             x="bar_label",
@@ -548,8 +618,10 @@ def _render_shuffle_tab(
         )
         fig_task.update_traces(textposition="outside", cliponaxis=False)
         fig_task.update_layout(
-            legend={"title": None, "orientation": "h", "y": 1.13},
-            margin={"t": 35, "b": 35, "l": 10, "r": 10},
+            legend={"title": None, "orientation": "h", "y": 1.15},
+            xaxis={"tickangle": tick_angle, "automargin": True},
+            yaxis={"rangemode": "tozero", "range": [0, max_ms * 1.18]} if max_ms > 0 else {},
+            margin={"t": 38, "b": 35, "l": 10, "r": 10},
         )
         st.plotly_chart(fig_task, config=PLOT_CONFIG)
 
@@ -599,7 +671,7 @@ def _render_shuffle_tab(
         st.plotly_chart(fig_stage, config=PLOT_CONFIG)
 
     with st.expander("Detailed task balance, RAM & spill table"):
-        lb_df = compute_load_balance_metrics(filtered_df)
+        lb_df = compute_load_balance_metrics(filtered_df, stages_df)
         if not lb_df.empty:
             lb_view = lb_df.copy()
             lb_view["display_engine"] = lb_view["engine_label"].map(display_engine_name)
@@ -624,18 +696,38 @@ def _render_shuffle_tab(
                 ],
                 hide_index=True,
                 column_config={
-                    "display_engine": st.column_config.TextColumn("Engine"),
-                    "workers": st.column_config.NumberColumn("Workers", format="%d"),
-                    "partitions": st.column_config.NumberColumn("Parts", format="%d"),
-                    "stage_count": st.column_config.NumberColumn("Stages", format="%d"),
-                    "task_count": st.column_config.NumberColumn("Tasks", format="%d"),
-                    "failed_tasks": st.column_config.NumberColumn("Failed", format="%d"),
-                    "task_duration_median_ms": st.column_config.NumberColumn("Task Med (ms)", format="%.0f"),
-                    "task_duration_max_ms": st.column_config.NumberColumn("Task Max (ms)", format="%d"),
-                    "skew_ratio": st.column_config.NumberColumn("Skew (max/med)", format="%.2f"),
-                    "shuffle_write_mb": st.column_config.NumberColumn("Shuffle W (MB)", format="%.2f"),
-                    "disk_spill_mb": st.column_config.NumberColumn("Spill (MB)", format="%.2f"),
-                    "peak_driver_rss_mb": st.column_config.NumberColumn("Peak RAM (MB)", format="%.0f"),
+                    "display_engine": st.column_config.TextColumn("Engine", width=135),
+                    "workers": st.column_config.NumberColumn("W", format="%d", width=42),
+                    "partitions": st.column_config.NumberColumn("P", format="%d", width=42),
+                    "stage_count": st.column_config.NumberColumn("Stages", format="%d", width=60),
+                    "task_count": st.column_config.NumberColumn("Tasks", format="%d", width=58),
+                    "failed_tasks": st.column_config.NumberColumn("Failed", format="%d", width=58),
+                    "task_duration_median_ms": st.column_config.NumberColumn(
+                        "Stg Med (ms)",
+                        format="%d",
+                        width=95,
+                        help="Median task duration of the dominant multi-task stage (excludes JIT warmup).",
+                    ),
+                    "task_duration_max_ms": st.column_config.NumberColumn(
+                        "Stg Max (ms)",
+                        format="%d",
+                        width=95,
+                        help="Max task duration of the dominant multi-task stage (excludes JIT warmup).",
+                    ),
+                    "skew_ratio": st.column_config.NumberColumn(
+                        "Skew",
+                        format="%.2f",
+                        width=62,
+                        help="Max / median task duration of the dominant multi-task stage (excludes JIT warmup).",
+                    ),
+                    "shuffle_write_mb": st.column_config.NumberColumn("Shuf W (MB)", format="%.2f", width=92),
+                    "disk_spill_mb": st.column_config.NumberColumn("Spill (MB)", format="%.2f", width=78),
+                    "peak_driver_rss_mb": st.column_config.NumberColumn(
+                        "Driver RAM",
+                        format="%d",
+                        width=90,
+                        help="Peak RSS (MB) of driver process tree (driver-only on remote cluster).",
+                    ),
                 },
             )
 
@@ -647,7 +739,8 @@ def _render_failures_tab(filtered_df: pd.DataFrame) -> None:
         st.success("No failed experiments in this selection.")
     else:
         f_view = failed_df.copy()
-        f_view["display_engine"] = f_view["engine"].map(display_engine_name)
+        f_view["engine_label"] = f_view.apply(format_engine_label, axis=1)
+        f_view["display_engine"] = f_view["engine_label"].map(display_engine_name)
         st.dataframe(
             f_view[["display_engine", "dataset_id", "k", "workers", "status", "error_message"]],
             hide_index=True,
@@ -667,21 +760,26 @@ def _render_failures_tab(filtered_df: pd.DataFrame) -> None:
     hist["display_engine"] = hist["engine_label"].map(display_engine_name)
     hist["throughput_mb_s"] = hist["throughput_bytes_sec"] / 1e6
     hist["shuffle_write_mb"] = hist["shuffle_write_bytes"] / 1e6
+    hist_cols = [
+        "display_engine",
+        "dataset_id",
+        "k",
+        "workers",
+        "partitions",
+    ]
+    if "repetition" in hist.columns and hist["repetition"].nunique() > 1:
+        hist_cols.append("repetition")
+    hist_cols.extend(
+        [
+            "execution_time_sec",
+            "throughput_mb_s",
+            "shuffle_write_mb",
+            "peak_driver_rss_mb",
+            "status",
+        ]
+    )
     st.dataframe(
-        hist[
-            [
-                "display_engine",
-                "dataset_id",
-                "k",
-                "workers",
-                "partitions",
-                "execution_time_sec",
-                "throughput_mb_s",
-                "shuffle_write_mb",
-                "peak_driver_rss_mb",
-                "status",
-            ]
-        ],
+        hist[hist_cols],
         hide_index=True,
         column_config={
             "display_engine": st.column_config.TextColumn("Engine"),
@@ -689,10 +787,15 @@ def _render_failures_tab(filtered_df: pd.DataFrame) -> None:
             "k": st.column_config.NumberColumn("k", format="%d"),
             "workers": st.column_config.NumberColumn("Workers", format="%d"),
             "partitions": st.column_config.NumberColumn("Partitions", format="%d"),
+            "repetition": st.column_config.NumberColumn("Rep", format="%d"),
             "execution_time_sec": st.column_config.NumberColumn("Time (s)", format="%.2f"),
             "throughput_mb_s": st.column_config.NumberColumn("Throughput (MB/s)", format="%.2f"),
             "shuffle_write_mb": st.column_config.NumberColumn("Shuffle W (MB)", format="%.2f"),
-            "peak_driver_rss_mb": st.column_config.NumberColumn("Peak RAM (MB)", format="%.0f"),
+            "peak_driver_rss_mb": st.column_config.NumberColumn(
+                "Driver RAM (MB)",
+                format="%d",
+                help="Peak RSS of driver process tree (driver-only on remote cluster).",
+            ),
             "status": st.column_config.TextColumn("Status"),
         },
     )
@@ -703,8 +806,9 @@ def main() -> None:
     st.title("Performance Analytics")
 
     storage_root = resolve_storage_root()
-    exp_df = _cached_experiments(storage_root)
-    stages_df = _cached_stages(storage_root)
+    mtime_token = storage_mtime_token(storage_root)
+    exp_df = _cached_experiments(storage_root, mtime_token)
+    stages_df = _cached_stages(storage_root, mtime_token)
 
     if exp_df.empty:
         st.info(
@@ -740,9 +844,15 @@ def main() -> None:
             if w_choice != "All":
                 sel_workers = [int(w_choice)]
 
+        sel_m: list[int] | None = None
         with st.expander("Advanced filters"):
             part_opts = sorted(int(v) for v in exp_df["partitions"].dropna().unique().tolist())
             sel_parts = st.multiselect("Partitions", part_opts, default=part_opts)
+            m_opts = sorted(int(v) for v in exp_df["m"].dropna().unique().tolist())
+            if len(m_opts) > 1:
+                chosen_m = st.multiselect("FastKmer m", m_opts, default=m_opts)
+                if len(chosen_m) < len(m_opts):
+                    sel_m = chosen_m
             cluster_opts = sorted(exp_df["cluster_config"].dropna().astype(str).unique().tolist())
             sel_clusters = st.multiselect("Cluster Config", cluster_opts, default=cluster_opts)
 
@@ -762,6 +872,11 @@ def main() -> None:
         partitions=sel_parts,
         cluster_configs=sel_clusters,
     )
+    if sel_m is not None:
+        m_mask_f = filtered_df["m"].isna() | filtered_df["m"].isin(sel_m)
+        filtered_df = filtered_df[m_mask_f].copy()
+        m_mask_c = cross_dataset_df["m"].isna() | cross_dataset_df["m"].isin(sel_m)
+        cross_dataset_df = cross_dataset_df[m_mask_c].copy()
 
     if filtered_df.empty:
         st.warning("No experiments match the selected filters.")
@@ -783,10 +898,18 @@ def main() -> None:
         peak_tp = "n/a"
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Fastest Engine", fastest_name, fastest_delta, delta_color="off", border=True)
-    k2.metric("Peak Throughput", peak_tp, border=True)
-    k3.metric("Completed Runs", ok_count, border=True)
-    k4.metric("Failed Runs", fail_count, border=True)
+    k1.metric(
+        "Fastest Engine",
+        fastest_name,
+        fastest_delta,
+        delta_color="off",
+        delta_arrow="off",
+        border=True,
+        height="stretch",
+    )
+    k2.metric("Peak Throughput", peak_tp, border=True, height="stretch")
+    k3.metric("Completed Runs", ok_count, border=True, height="stretch")
+    k4.metric("Failed Runs", fail_count, border=True, height="stretch")
 
     tab1, tab2, tab3, tab4 = st.tabs(
         ["Overview", "Scaling", "Shuffle & Resources", "Failures & History"]
@@ -794,7 +917,7 @@ def main() -> None:
     with tab1:
         _render_overview_tab(agg_df)
     with tab2:
-        _render_scaling_tab(sel_dataset, sel_k, filtered_df, cross_dataset_df)
+        _render_scaling_tab(sel_dataset, sel_k, filtered_df, cross_dataset_df, sel_workers)
     with tab3:
         _render_shuffle_tab(filtered_df, agg_df, stages_df)
     with tab4:
